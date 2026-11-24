@@ -419,8 +419,10 @@ def _evaluate_rescue(simulation, rover, folder, terrain, deployed_at, spawned_ob
     max_abs_pitch_deg = 0.0
     loc_errors = []
     reports = []
+    unverified_reports = []
     deliveries = []
     events_seen = set()
+    used_confirm_tokens = set()
     settled_after_status_s = None
 
     def match_current(rep_list=None):
@@ -530,18 +532,32 @@ def _evaluate_rescue(simulation, rover, folder, terrain, deployed_at, spawned_ob
                 events_seen.add(key)
                 if event.get("type") == "report":
                     reports.append(event.copy())
+                elif event.get("type") == "unverified_report":
+                    unverified_reports.append(event.copy())
                 elif event.get("type") == "delivery":
                     assignment = match_current()
                     rep_idx = next((i for i, r in enumerate(reports) if r.get("track_id") == event.get("track_id")), None)
+                    rep_evt = reports[rep_idx] if rep_idx is not None else None
                     target_idx = assignment.get(rep_idx)
                     dist_m = (float(np.linalg.norm(xy - true_points[target_idx]))
                               if target_idx is not None else float("inf"))
                     already = {d["victim_id"] for d in deliveries if d["valid"]}
+                    token = event.get("confirm_token")
+                    token_ok = (
+                        bool(event.get("onboard_confirmed", False))
+                        and rep_evt is not None
+                        and bool(rep_evt.get("onboard_confirmed", False))
+                        and token is not None
+                        and token == rep_evt.get("confirm_token")
+                        and token not in used_confirm_tokens
+                    )
                     valid = physical_delivery_ok(
                         target_idx is not None, stationary_s, dist_m, physical_cargo, delivery_tol,
-                    )
+                    ) and token_ok
                     if target_idx is not None and targets[target_idx]["id"] in already:
                         valid = False
+                    if token is not None:
+                        used_confirm_tokens.add(token)
                     physical_cargo = max(0, physical_cargo - 1)
                     dropped_idx = initial_cargo - physical_cargo
                     try:
@@ -550,10 +566,11 @@ def _evaluate_rescue(simulation, rover, folder, terrain, deployed_at, spawned_ob
                             crate_field.setSFVec3f([0.001, 0.001, 0.001])
                     except Exception:
                         pass
-                    rep_ts = reports[rep_idx]["timestamp_s"] if rep_idx is not None else None
+                    rep_ts = rep_evt["timestamp_s"] if rep_evt is not None else None
                     deliveries.append(dict(
                         event,
                         valid=bool(valid),
+                        token_bound_ok=bool(token_ok),
                         victim_id=targets[target_idx]["id"] if target_idx is not None else None,
                         true_distance_m=round(dist_m, 4) if math.isfinite(dist_m) else None,
                         stationary_s=round(stationary_s, 3),
@@ -681,6 +698,14 @@ def _evaluate_rescue(simulation, rover, folder, terrain, deployed_at, spawned_ob
     if mission_success:
         overall_status = "MISSION_SUCCESS"
         failure_reason = None
+    elif collisions == 0 and not unsafe_state and len(delivered_ids) > 0 and len(delivered_ids) < target_deliveries:
+        overall_status = "MISSION_PARTIAL"
+        reasons = [f"DELIVERED={len(delivered_ids)}/{target_deliveries}"]
+        if unverified_reports:
+            reasons.append(f"UNVERIFIED_SKIPS={len(unverified_reports)}")
+        if rover_status.get("reason"):
+            reasons.append(rover_status["reason"])
+        failure_reason = "; ".join(reasons)
     elif rover_status.get("status") == "STOPPED_SAFE" and collisions == 0 and not unsafe_state:
         overall_status = "STOPPED_SAFE"
         failure_reason = rover_status.get("reason") or "STOPPED_SAFE"
@@ -691,6 +716,8 @@ def _evaluate_rescue(simulation, rover, folder, terrain, deployed_at, spawned_ob
             reasons.append(rover_status["reason"])
         if len(delivered_ids) < target_deliveries:
             reasons.append(f"DELIVERED={len(delivered_ids)}/{target_deliveries}")
+        if unverified_reports:
+            reasons.append(f"UNVERIFIED_SKIPS={len(unverified_reports)}")
         if false_reports > 0:
             reasons.append(f"FALSE_REPORTS={false_reports}")
         if collisions > 0:
@@ -731,12 +758,15 @@ def _evaluate_rescue(simulation, rover, folder, terrain, deployed_at, spawned_ob
         aerial_candidates_audit=aerial_audit,
         effective_reports=len(matches),
         total_reports=len(reports),
+        unverified_reports_count=len(unverified_reports),
+        unverified_reports=unverified_reports,
         false_reports=false_reports,
         valid_cross_view_reports=valid_cross_view,
         localization_errors_m=report_errors,
         localization_rmse_m=round(math.sqrt(float(np.mean(np.square(report_errors)))), 4) if report_errors else None,
         delivered_people=len(delivered_ids),
         delivered_victim_ids=delivered_ids,
+        cargo_remaining=physical_cargo,
         deliveries=deliveries,
         deployment_time_s=round(float(deployed_at), 3),
         drive_start_time_s=round(float(rover_status.get("drive_start_s", drive_start_s)), 3),
@@ -764,7 +794,10 @@ def _evaluate_rescue(simulation, rover, folder, terrain, deployed_at, spawned_ob
             max=round(float(np.max(loc_errors)), 4),
         ) if loc_errors else None),
     )
-    (eval_dir / "events.json").write_text(json.dumps(dict(reports=reports, deliveries=deliveries), indent=2, ensure_ascii=False), encoding="utf-8")
+    (eval_dir / "events.json").write_text(
+        json.dumps(dict(reports=reports, unverified_reports=unverified_reports, deliveries=deliveries), indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
     (eval_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     try:
         simulation.exportImage(str(eval_dir / "final_scene.png"), 90)

@@ -390,7 +390,7 @@ class OnboardObstacleMap:
 
     def __init__(self, grid, prior_states, ground_z_m, planning_cost, rover_radius_m,
                  confirm_frames=2, subdiv=4, prior_margin_m=0.25, obstacle_margin_m=0.33,
-                 blocked_margin_m=0.36):
+                 blocked_margin_m=0.36, allow_miss_only_clear=False):
         self.grid = grid
         self.prior_states = np.asarray(prior_states, dtype=np.int8).copy()
         self.ground_z_m = np.asarray(ground_z_m, dtype=float).copy()
@@ -402,6 +402,9 @@ class OnboardObstacleMap:
         self.prior_margin_m = float(prior_margin_m)
         self.obstacle_margin_m = float(obstacle_margin_m)
         self.blocked_margin_m = float(blocked_margin_m)
+        self.allow_miss_only_clear = bool(allow_miss_only_clear)
+        self.clearing_mode = "miss_count_legacy" if self.allow_miss_only_clear else "conservative_static_hold"
+        self.cleared_cells_count = 0
 
         self.fine_grid = Grid(
             grid.origin,
@@ -419,9 +422,12 @@ class OnboardObstacleMap:
         self.miss_counts = np.zeros(self.fine_grid.shape, dtype=np.int16)
         self.fine_onboard_blocked = np.zeros(self.fine_grid.shape, dtype=bool)
         self.protected_blocked = np.zeros(self.fine_grid.shape, dtype=bool)
-        self.stale_clear_ticks = 18  # 1.8 s of clear close-range LiDAR view frees vacated dynamic cells.
+        self.stale_clear_ticks = 18  # Legacy threshold; disabled by default until ray-verified clearing lands.
         self.cell_sources = {}  # fine (r, c) -> set of {"lidar", "rgbd"}
         self.coarse_sources = {}  # coarse (r, c) -> set of {"lidar", "rgbd"}
+        self.map_version = 0
+        self.last_newly_freed_fine = np.zeros(self.fine_grid.shape, dtype=bool)
+        self.last_replan_audit = None
         self._dirty = True
         self._effective_cache = None
         self._usable_cache = None
@@ -497,7 +503,7 @@ class OnboardObstacleMap:
             self._dirty = True
         return added
 
-    def mark_no_runover_zone(self, center_xy, radius_m=0.68, keep_clear_xy=None, keep_clear_radius_m=0.50):
+    def mark_no_runover_zone(self, center_xy, radius_m=0.65, keep_clear_xy=None, keep_clear_radius_m=0.50):
         """Permanently block a detected victim's footprint on the fine onboard map so the rover never drives over it."""
         center_xy = np.asarray(center_xy[:2], dtype=float)
         keep_xy = None if keep_clear_xy is None else np.asarray(keep_clear_xy[:2], dtype=float)
@@ -609,27 +615,29 @@ class OnboardObstacleMap:
                 if (r, c) not in filtered:
                     self.confirm_counts[r, c] = max(0, int(self.confirm_counts[r, c]) - 1)
 
-        # Dynamic obstacle clearing: if a previously latched onboard cell is within close 360 deg
-        # LiDAR range (0.45..2.6 m) and gets zero hits for `stale_clear_ticks`, un-latch it so a
-        # moving obstacle does not leave a permanent ghost wall across a passable corridor.
-        latched = np.argwhere(self.fine_onboard_blocked)
-        if len(latched):
-            for r, c in latched:
-                if self.protected_blocked[r, c]:
-                    continue
-                key = (int(r), int(c))
-                if key in filtered:
-                    self.miss_counts[r, c] = 0
-                    continue
-                center = self.fine_grid.center(key)
-                dist = float(np.linalg.norm(center - rover_xy))
-                if 0.45 <= dist <= 2.6:
-                    self.miss_counts[r, c] = int(self.miss_counts[r, c]) + 1
-                    if self.miss_counts[r, c] >= self.stale_clear_ticks:
-                        self.fine_onboard_blocked[r, c] = False
-                        self.confirm_counts[r, c] = 0
+        # Conservative Batch 1A static-occlusion guard: do NOT un-latch occupied cells based on
+        # empty/missed observations alone (occlusions, dropped frames, or RGB-D blind spots must
+        # keep occupancy intact until ray-verified free-space clearing lands in Batch 1B).
+        if self.allow_miss_only_clear:
+            latched = np.argwhere(self.fine_onboard_blocked)
+            if len(latched):
+                for r, c in latched:
+                    if self.protected_blocked[r, c]:
+                        continue
+                    key = (int(r), int(c))
+                    if key in filtered:
                         self.miss_counts[r, c] = 0
-                        self._dirty = True
+                        continue
+                    center = self.fine_grid.center(key)
+                    dist = float(np.linalg.norm(center - rover_xy))
+                    if 0.45 <= dist <= 2.6:
+                        self.miss_counts[r, c] = int(self.miss_counts[r, c]) + 1
+                        if self.miss_counts[r, c] >= self.stale_clear_ticks:
+                            self.fine_onboard_blocked[r, c] = False
+                            self.confirm_counts[r, c] = 0
+                            self.miss_counts[r, c] = 0
+                            self.cleared_cells_count += 1
+                            self._dirty = True
 
         newly_blocked = []
         for (r, c), sources in filtered.items():

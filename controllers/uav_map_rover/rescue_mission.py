@@ -6,6 +6,7 @@ Zero access to simulator ground truth.
 """
 from pathlib import Path
 import math
+import os
 import sys
 
 import numpy as np
@@ -19,9 +20,41 @@ if str(ROOT / "controllers/search_agent") not in sys.path:
     sys.path.insert(0, str(ROOT / "controllers/search_agent"))
 from perception import covariance_intersection
 
+VICTIM_NO_RUNOVER_RADIUS_M = 0.65
+ROVER_HALF_DIAGONAL_M = 0.254  # hypot(0.150, 0.205) wheel corner envelope
+TURN_SWEEP_CLEARANCE_RADIUS_M = 0.36
+DEFAULT_IDEAL_STANDOFF_M = 1.32
+DEFAULT_SWEEP_ANGLES_DEG = (22.0, -22.0)
+
+
+def configured_ideal_standoff_m(default: float = DEFAULT_IDEAL_STANDOFF_M) -> float:
+    raw = os.environ.get("UAV_RESCUE_IDEAL_STANDOFF_M")
+    if raw is None or not raw.strip():
+        return float(default)
+    val = float(raw)
+    return float(np.clip(val, 0.95, 1.55))
+
+
+def parse_confirm_sweep_angles_deg(raw: str | None = None, max_sweeps: int = 2) -> list[float]:
+    """Parse configurable onboard confirmation yaw-sweep offsets (degrees), capped at `max_sweeps`."""
+    text = os.environ.get("UAV_RESCUE_SWEEP_ANGLES_DEG") if raw is None else raw
+    if text is None or not str(text).strip():
+        return list(DEFAULT_SWEEP_ANGLES_DEG[:max_sweeps])
+    out = []
+    for tok in str(text).split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        ang = float(tok)
+        if abs(ang) > 1e-3:
+            out.append(float(np.clip(ang, -45.0, 45.0)))
+        if len(out) >= max_sweeps:
+            break
+    return out
+
 
 def _mask_victims_on_states(grid, states, exclude_victims_xy, rover_radius_m,
-                            exclusion_radius_m=0.60, start_xy=None):
+                            exclusion_radius_m=VICTIM_NO_RUNOVER_RADIUS_M, start_xy=None):
     """Return a copy of coarse `states` with detected victim footprints marked BLOCKED.
 
     Preserves usability of `start_xy` if the rover is already parked near a victim so
@@ -66,9 +99,12 @@ def _mask_victims_on_states(grid, states, exclude_victims_xy, rover_radius_m,
 def select_victim_approach_point(grid, states, planning_cost, start_xy, victim_xy,
                                  rover_radius_m, vctp=None, planner_mode="igha_vctp",
                                  start_yaw=0.0, min_standoff_m=0.85, max_standoff_m=1.58,
-                                 ideal_standoff_m=1.32, exclude_victims_xy=None,
-                                 victim_exclusion_radius_m=0.60):
+                                 ideal_standoff_m=None, exclude_victims_xy=None,
+                                 victim_exclusion_radius_m=VICTIM_NO_RUNOVER_RADIUS_M):
     """Select a safe confirmed approach pose beside a detected victim and plan a global route."""
+    if ideal_standoff_m is None:
+        ideal_standoff_m = configured_ideal_standoff_m(DEFAULT_IDEAL_STANDOFF_M)
+    ideal_standoff_m = float(ideal_standoff_m)
     start_xy = np.asarray(start_xy, dtype=float)
     victim_xy = np.asarray(victim_xy, dtype=float)
     all_victims = list(exclude_victims_xy) if exclude_victims_xy else [victim_xy]
@@ -161,7 +197,6 @@ def select_victim_approach_point(grid, states, planning_cost, start_xy, victim_x
                     igha_stats=igha["stats"],
                 )
             last_reason = igha.get("reason", "IGHA_NO_ROUTE")
-            # Fall back to confirmed 2D A* only if no VCTP+IGHA* candidate succeeds across ring.
             continue
 
         vctp_audit = vctp.audit_route(astar_path) if vctp is not None else None
@@ -177,27 +212,37 @@ def select_victim_approach_point(grid, states, planning_cost, start_xy, victim_x
             vctp_audit=vctp_audit,
         )
 
-    # If igha_vctp failed on fine bumps right near the victim, check if confirmed A* reaches safely.
+    # Hard geometric vetting: A* fallback is permitted ONLY if the candidate passes full uncached
+    # PATH + SWEEP VCTP verification (never bypass VCTP on fallback).
     if planner_mode == "igha_vctp":
         for _, standoff, approach_yaw, axy, _ in candidates[:6]:
             try:
                 astar_path = plan(grid, planning_states, start_xy, axy, rover_radius_m, planning_cost)
                 astar_len = float(np.linalg.norm(np.diff(astar_path, axis=0), axis=1).sum())
-                vctp_audit = vctp.audit_route(astar_path) if vctp is not None else None
-                return dict(
-                    status="PLANNED",
-                    planner="astar_fallback",
-                    fallback_reason=last_reason,
-                    victim_xy_m=victim_xy.tolist(),
-                    approach_xy_m=axy.tolist(),
-                    approach_yaw_rad=round(approach_yaw, 4),
-                    standoff_m=round(standoff, 3),
-                    route_xy_m=astar_path.tolist(),
-                    route_length_m=astar_len,
-                    vctp_audit=vctp_audit,
-                )
             except ValueError:
                 continue
+            vctp_audit = None
+            if vctp is not None:
+                vctp_audit = vctp.audit_path_and_sweep(astar_path, start_yaw=start_yaw)
+                if not vctp_audit["all_passed"]:
+                    ff = vctp_audit.get("first_failure") or {}
+                    last_reason = (
+                        f"ASTAR_FALLBACK_VCTP_REJECTED: {ff.get('status', 'FAIL')} "
+                        f"{ff.get('reason', 'VCTP_FAILED')}@{ff.get('kind', 'path')}"
+                    )
+                    continue
+            return dict(
+                status="PLANNED",
+                planner="astar_fallback",
+                fallback_reason=last_reason,
+                victim_xy_m=victim_xy.tolist(),
+                approach_xy_m=axy.tolist(),
+                approach_yaw_rad=round(approach_yaw, 4),
+                standoff_m=round(standoff, 3),
+                route_xy_m=astar_path.tolist(),
+                route_length_m=astar_len,
+                vctp_audit=vctp_audit,
+            )
 
     dual = plan_dual(grid, states, start_xy, candidates[0][3], rover_radius_m, planning_cost)
     return dict(
@@ -209,10 +254,21 @@ def select_victim_approach_point(grid, states, planning_cost, start_xy, victim_x
     )
 
 
+def _candidate_priority_tier(victim: dict) -> int:
+    """Rank high-support multi-view candidates ahead of marginal 2-view low-score clues."""
+    if "views" not in victim:
+        return 0
+    views = int(victim.get("views", 0))
+    max_score = float(victim.get("max_score", victim.get("mean_score", 0.0)))
+    if views >= 3 or max_score >= 0.60:
+        return 0
+    return 1
+
+
 def plan_next_victim(grid, states, planning_cost, rover_xy, rover_yaw,
                      remaining_victims, rover_radius_m, vctp=None, planner_mode="igha_vctp",
-                     exclude_victims_xy=None):
-    """Select the shortest-route confirmed reachable detected victim from current rover pose."""
+                     exclude_victims_xy=None, ideal_standoff_m=None):
+    """Select the highest-priority shortest-route confirmed reachable detected victim."""
     all_exclude = (list(exclude_victims_xy) if exclude_victims_xy is not None
                    else [v["mean_enu_m"] for v in remaining_victims])
     plans = []
@@ -220,49 +276,240 @@ def plan_next_victim(grid, states, planning_cost, rover_xy, rover_yaw,
         res = select_victim_approach_point(
             grid, states, planning_cost, rover_xy, victim["mean_enu_m"],
             rover_radius_m, vctp=vctp, planner_mode=planner_mode, start_yaw=rover_yaw,
-            exclude_victims_xy=all_exclude,
+            ideal_standoff_m=ideal_standoff_m, exclude_victims_xy=all_exclude,
         )
         res["victim_candidate"] = victim
+        res["priority_tier"] = _candidate_priority_tier(victim)
         plans.append(res)
     reachable = [p for p in plans if p["status"] == "PLANNED"]
     if not reachable:
         return None, plans
-    reachable.sort(key=lambda item: item["route_length_m"])
+    reachable.sort(key=lambda item: (item["priority_tier"], item["route_length_m"]))
     return reachable[0], plans
 
 
-def confirm_victim_onboard(detector, bgr, depth, pose_xy, yaw, roll, pitch,
-                           score_min, victim_mean_enu, victim_cov_enu, max_assoc_m=1.8):
-    """Run onboard rover RGB-D person detection and fuse with aerial ENU estimate if matched."""
-    pose_2d = np.array([float(pose_xy[0]), float(pose_xy[1]), float(yaw)], dtype=float)
-    pose_cov = np.diag([0.06 ** 2, 0.06 ** 2, 0.02 ** 2])
-    detections = [
-        d for d in detector.localize(bgr, depth, pose_2d, pose_cov, (float(roll), float(pitch)))
-        if float(d["score"]) >= float(score_min)
-    ]
-    if not detections:
-        return dict(confirmed=False, fused_xy_m=list(map(float, victim_mean_enu)),
-                    fused_cov_enu=np.asarray(victim_cov_enu, dtype=float).tolist(),
-                    rover_detections=0)
+def can_turn_in_place_safely(pose_xy, yaw_from, yaw_to, onboard_map=None,
+                             obstacles_enu=None, victim_zones_xy=None, vctp=None,
+                             sweep_radius_m=TURN_SWEEP_CLEARANCE_RADIUS_M,
+                             victim_radius_m=VICTIM_NO_RUNOVER_RADIUS_M,
+                             min_map_clearance_m=0.22,
+                             max_yaw_step_rad=math.radians(7.5)):
+    """Verify obstacle clearance, victim no-runover margin, and uncached VCTP yaw sweep."""
+    pose_xy = np.asarray(pose_xy[:2], dtype=float)
+    if obstacles_enu is not None and len(obstacles_enu) > 0:
+        obs = np.asarray(obstacles_enu, dtype=float).reshape(-1, 2)
+        min_obs = float(np.min(np.linalg.norm(obs - pose_xy[None, :], axis=1)))
+        if min_obs < float(sweep_radius_m):
+            return False, f"SWEEP_OBSTACLE_TOO_CLOSE({min_obs:.3f}m<{sweep_radius_m:.2f}m)"
 
+    if victim_zones_xy:
+        min_victim_clearance = float(victim_radius_m) + ROVER_HALF_DIAGONAL_M
+        for vxy in victim_zones_xy:
+            d = float(np.linalg.norm(pose_xy - np.asarray(vxy[:2], dtype=float)))
+            if d < min_victim_clearance:
+                return False, f"SWEEP_VICTIM_ZONE_MARGIN({d:.3f}m<{min_victim_clearance:.2f}m)"
+
+    if onboard_map is not None:
+        map_clear = float(onboard_map.continuous_clearance(pose_xy))
+        if map_clear < float(min_map_clearance_m):
+            return False, f"SWEEP_MAP_CLEARANCE({map_clear:.3f}m<{min_map_clearance_m:.2f}m)"
+
+    if vctp is not None:
+        audit = vctp.audit_yaw_sweep(
+            float(pose_xy[0]), float(pose_xy[1]), float(yaw_from), float(yaw_to),
+            max_yaw_step_rad=max_yaw_step_rad,
+        )
+        if not audit["all_passed"]:
+            ff = audit.get("first_failure") or {}
+            return False, f"SWEEP_VCTP_{ff.get('status', 'FAIL')}:{ff.get('reason', 'VCTP_FAILED')}"
+
+    return True, "OK"
+
+
+def confirm_victim_onboard(detector, bgr, depth, pose_xy, yaw, roll, pitch,
+                           score_min, victim_mean_enu, victim_cov_enu, max_assoc_m=1.8,
+                           frame_age_s=0.0, max_frame_age_s=0.30,
+                           stationary_s=None, min_stationary_s=0.40,
+                           radius_95_m=None):
+    """Run onboard rover RGB-D person detection with freshness & diagnostic reporting."""
     target = np.asarray(victim_mean_enu, dtype=float)
+    pose_xy_arr = np.asarray(pose_xy[:2], dtype=float)
+    standoff_m = round(float(np.linalg.norm(pose_xy_arr - target)), 3)
+    checked_yaw = round(float(yaw), 4)
+    assoc_limit = float(max_assoc_m)
+    if radius_95_m is not None and math.isfinite(float(radius_95_m)):
+        assoc_limit = min(float(max_assoc_m), max(1.50, 1.5 * float(radius_95_m)))
+
+    base_fail = dict(
+        confirmed=False,
+        fused_xy_m=target.tolist(),
+        fused_cov_enu=np.asarray(victim_cov_enu, dtype=float).tolist(),
+        rover_detections=0,
+        raw_detections=0,
+        raw_max_score=None,
+        nearest_det_dist_m=None,
+        standoff_m=standoff_m,
+        checked_yaw_rad=checked_yaw,
+        assoc_limit_m=round(assoc_limit, 3),
+        frame_age_s=round(float(frame_age_s), 4),
+    )
+
+    if stationary_s is not None and float(stationary_s) < float(min_stationary_s):
+        return dict(base_fail, reject_reason="NOT_SETTLED")
+    if frame_age_s is not None and float(frame_age_s) > float(max_frame_age_s):
+        return dict(base_fail, reject_reason="STALE_FRAME")
+
+    pose_2d = np.array([float(pose_xy_arr[0]), float(pose_xy_arr[1]), float(yaw)], dtype=float)
+    pose_cov = np.diag([0.06 ** 2, 0.06 ** 2, 0.02 ** 2])
+    all_dets = list(detector.localize(bgr, depth, pose_2d, pose_cov, (float(roll), float(pitch))))
+    det_diag = getattr(detector, "last_localize_diagnostics", None)
+    raw_max_score = round(max((float(d["score"]) for d in all_dets), default=0.0), 4) if all_dets else None
+    if raw_max_score is None and isinstance(det_diag, dict):
+        raw_max_score = det_diag.get("raw_box_max_score")
+
+    detections = [d for d in all_dets if float(d["score"]) >= float(score_min)]
+    if not detections:
+        if all_dets:
+            reason = "LOW_CONF"
+        elif isinstance(det_diag, dict) and det_diag.get("raw_box_count", 0) > 0:
+            reason = ("DEPTH_MAD_REJECT" if det_diag.get("depth_rejected_mad", 0) > 0
+                      else "SPARSE_DEPTH_REJECT")
+        else:
+            reason = "NO_DETECTION"
+        return dict(
+            base_fail,
+            reject_reason=reason,
+            raw_detections=len(all_dets),
+            raw_max_score=raw_max_score,
+            diagnostics=det_diag,
+        )
+
     best = min(detections, key=lambda d: float(np.linalg.norm(d["mean"] - target)))
     dist = float(np.linalg.norm(best["mean"] - target))
-    if dist > max_assoc_m:
-        return dict(confirmed=False, fused_xy_m=target.tolist(),
-                    fused_cov_enu=np.asarray(victim_cov_enu, dtype=float).tolist(),
-                    rover_detections=len(detections), nearest_det_dist_m=round(dist, 3))
+    if dist > assoc_limit:
+        return dict(
+            base_fail,
+            reject_reason="ASSOC_DIST_EXCEEDED",
+            rover_detections=len(detections),
+            raw_detections=len(all_dets),
+            raw_max_score=raw_max_score,
+            nearest_det_dist_m=round(dist, 3),
+            diagnostics=det_diag,
+        )
 
     fused_mean, fused_cov = covariance_intersection(
         target, np.asarray(victim_cov_enu, dtype=float), best["mean"], best["cov"]
     )
     return dict(
         confirmed=True,
+        reject_reason="OK",
         fused_xy_m=[round(float(fused_mean[0]), 4), round(float(fused_mean[1]), 4)],
         fused_cov_enu=[[round(float(v), 5) for v in row] for row in fused_cov],
         rover_xy_m=[round(float(best["mean"][0]), 4), round(float(best["mean"][1]), 4)],
         rover_score=round(float(best["score"]), 4),
         rover_depth_m=round(float(best["depth"]), 3),
         association_dist_m=round(dist, 3),
+        assoc_limit_m=round(assoc_limit, 3),
         rover_detections=len(detections),
+        raw_detections=len(all_dets),
+        raw_max_score=raw_max_score,
+        standoff_m=standoff_m,
+        checked_yaw_rad=checked_yaw,
+        frame_age_s=round(float(frame_age_s), 4),
+        diagnostics=det_diag,
+    )
+
+
+def resolve_confirmation_outcome(victim, best_confirm, cargo_before, now_s,
+                                 rover_est_xy, approach_xy, confirm_img_rel,
+                                 attempt_logs=None):
+    """Bind report, delivery, and cargo decrement strictly to verified onboard confirmation.
+
+    If `best_confirm` is missing or unconfirmed, preserves `cargo_before` unchanged and
+    emits an `unverified_report` without any `delivery` event.
+    """
+    vid = int(victim["id"])
+    cargo_before = max(0, int(cargo_before))
+    attempt_logs = list(attempt_logs or [])
+
+    if best_confirm and best_confirm.get("confirmed") and cargo_before > 0:
+        confirm_token = f"confirm_v{vid}_{round(float(now_s), 2)}"
+        new_cargo = cargo_before - 1
+        report_xy = best_confirm["fused_xy_m"]
+        report_cov = best_confirm["fused_cov_enu"]
+        sources = ["rover", "uav"]
+        report_event = dict(
+            type="report",
+            track_id=vid,
+            confirm_token=confirm_token,
+            onboard_confirmed=True,
+            timestamp_s=round(float(now_s), 3),
+            xy=report_xy,
+            covariance=report_cov,
+            score=best_confirm["rover_score"],
+            sources=sources,
+            association_dist_m=best_confirm.get("association_dist_m"),
+            checked_yaw_rad=best_confirm.get("checked_yaw_rad"),
+            standoff_m=best_confirm.get("standoff_m"),
+            frame_age_s=best_confirm.get("frame_age_s", 0.0),
+            attempts=attempt_logs,
+            evidence=confirm_img_rel,
+            aerial_evidence=victim.get("evidence", [])[:2],
+        )
+        delivery_event = dict(
+            type="delivery",
+            track_id=vid,
+            confirm_token=confirm_token,
+            onboard_confirmed=True,
+            timestamp_s=round(float(now_s) + 0.1, 3),
+            estimated_xy=[round(float(rover_est_xy[0]), 4), round(float(rover_est_xy[1]), 4)],
+            approach_xy_m=[round(float(approach_xy[0]), 4), round(float(approach_xy[1]), 4)],
+            cargo_remaining=new_cargo,
+            sources=sources,
+        )
+        return dict(
+            delivered=True,
+            leg_status="DELIVERED",
+            confirm_token=confirm_token,
+            cargo_remaining=new_cargo,
+            report_xy=report_xy,
+            report_cov=report_cov,
+            sources=sources,
+            skip_reason=None,
+            events=[report_event, delivery_event],
+        )
+
+    reasons = [a.get("reject_reason") or a.get("skip_reason") for a in attempt_logs if a]
+    skip_reason = (
+        "NO_CARGO_REMAINING" if (best_confirm and best_confirm.get("confirmed") and cargo_before <= 0)
+        else (reasons[-1] if reasons else "ONBOARD_UNCONFIRMED")
+    )
+    raw_scores = [a["raw_max_score"] for a in attempt_logs if a.get("raw_max_score") is not None]
+    unverified_event = dict(
+        type="unverified_report",
+        track_id=vid,
+        confirm_token=None,
+        onboard_confirmed=False,
+        timestamp_s=round(float(now_s), 3),
+        xy=list(map(float, victim["mean_enu_m"])),
+        covariance=victim["covariance_enu"],
+        aerial_score=victim.get("max_score", victim.get("mean_score")),
+        raw_max_score=max(raw_scores) if raw_scores else None,
+        sources=["uav"],
+        skip_reason=skip_reason,
+        cargo_remaining=cargo_before,
+        attempts=attempt_logs,
+        evidence=confirm_img_rel,
+        aerial_evidence=victim.get("evidence", [])[:2],
+    )
+    return dict(
+        delivered=False,
+        leg_status="UNVERIFIED_SKIP",
+        confirm_token=None,
+        cargo_remaining=cargo_before,
+        report_xy=list(map(float, victim["mean_enu_m"])),
+        report_cov=victim["covariance_enu"],
+        sources=["uav"],
+        skip_reason=skip_reason,
+        events=[unverified_event],
     )

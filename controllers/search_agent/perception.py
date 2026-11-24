@@ -114,7 +114,15 @@ class PersonDetector:
         detections = []
         height, width = depth.shape
         focal = width/2
-        for bbox, score, mask in self.detect(bgr, depth):
+        raw_boxes = list(self.detect(bgr, depth))
+        diag = dict(
+            raw_box_count=len(raw_boxes),
+            raw_box_max_score=round(max((float(s) for _, s, _ in raw_boxes), default=0.0), 4) if raw_boxes else None,
+            depth_rejected_sparse=0,
+            depth_rejected_mad=0,
+            depth_samples=[],
+        )
+        for bbox, score, mask in raw_boxes:
             x1,y1,x2,y2 = bbox
             x1,x2,y1,y2 = max(0,x1),min(width,x2),max(0,y1),min(height,y2)
             if mask is None:
@@ -122,11 +130,17 @@ class PersonDetector:
                 dx,dy = max(1,(x2-x1)//5),max(1,(y2-y1)//5)
                 mask[y1+dy:y2-dy,x1+dx:x2-dx] = True
             use = mask & np.isfinite(depth) & (depth>.3) & (depth<8)
-            if np.count_nonzero(use)<5:
+            valid_px = int(np.count_nonzero(use))
+            if valid_px < 5:
+                diag["depth_rejected_sparse"] += 1
+                diag["depth_samples"].append(dict(score=round(float(score), 4), valid_px=valid_px, mad_m=None, reason="SPARSE_DEPTH"))
                 continue
             rows,cols = np.nonzero(use)
             z = float(np.median(depth[use]))
-            if np.median(np.abs(depth[use]-z))>.45:
+            mad = float(np.median(np.abs(depth[use]-z)))
+            if mad > .45:
+                diag["depth_rejected_mad"] += 1
+                diag["depth_samples"].append(dict(score=round(float(score), 4), valid_px=valid_px, depth_m=round(z, 3), mad_m=round(mad, 3), reason="DEPTH_MAD"))
                 continue
             pixel=np.array([float(np.median(cols)),float(np.median(rows)),z])
             local=project_depth(pixel,width,height,*attitude)[0,:2]
@@ -140,7 +154,9 @@ class PersonDetector:
             j = np.array([[1,0,-world_ray[1]],[0,1,world_ray[0]]])
             transform = rotation(pose[2])
             cov = transform @ r @ transform.T+j @ pose_cov @ j.T+np.eye(2)*self.bias_std**2
-            detections.append(dict(mean=mean,cov=cov,score=score,bbox=bbox,depth=z,local_xy=local))
+            diag["depth_samples"].append(dict(score=round(float(score), 4), valid_px=valid_px, depth_m=round(z, 3), mad_m=round(mad, 3), reason="OK"))
+            detections.append(dict(mean=mean,cov=cov,score=score,bbox=bbox,depth=z,local_xy=local,valid_px=valid_px,depth_mad_m=mad))
+        self.last_localize_diagnostics = diag
         return detections
 
 

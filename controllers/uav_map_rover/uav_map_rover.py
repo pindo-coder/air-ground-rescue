@@ -24,7 +24,15 @@ from route_tracker import (
     wheel_velocities_rad_s,
     wrap_angle,
 )
-from rescue_mission import confirm_victim_onboard, plan_next_victim
+from rescue_mission import (
+    VICTIM_NO_RUNOVER_RADIUS_M,
+    can_turn_in_place_safely,
+    configured_ideal_standoff_m,
+    confirm_victim_onboard,
+    parse_confirm_sweep_angles_deg,
+    plan_next_victim,
+    resolve_confirmation_outcome,
+)
 from vctp import FineTerrainSurface, VctpChecker
 
 
@@ -765,115 +773,212 @@ def run_rescue_mission(robot, folder, settings, grid, states, layers, map_file, 
                         break
                     continue
 
-                # Face the detected victim, settle >= 1.8 s, and verify with onboard RGB-D.
+                # Face the detected victim, verify with fresh settled RGB-D frames, and sweep up to 2 safe angles if needed.
                 target_xy = np.asarray(victim["mean_enu_m"], dtype=float)
-                face_deadline = robot.getTime() + 5.0
-                while robot.step(period_ms) != -1 and robot.getTime() < face_deadline:
-                    g = np.asarray(gps.getValues(), dtype=float)
-                    rpy = np.asarray(imu.getRollPitchYaw(), dtype=float)
-                    wheels = np.asarray([enc.getValue() for enc in encoders], dtype=float)
-                    pose_xyz, yaw = estimator.update(g, rpy, wheels, dt, grid, layers["ground_z_m"])
-                    desired_yaw = math.atan2(target_xy[1] - pose_xyz[1], target_xy[0] - pose_xyz[0])
-                    err = wrap_angle(desired_yaw - yaw)
-                    if abs(err) < 0.14:
-                        break
-                    w_turn = float(np.clip(1.6 * err, -0.75, 0.75))
-                    l_r, r_r = wheel_velocities_rad_s(0.0, w_turn)
-                    motors[0].setVelocity(l_r)
-                    motors[1].setVelocity(r_r)
-                    publish_state("FACE_VICTIM", vid)
-                    maybe_record_rover_cams()
-
-                for motor in motors:
-                    motor.setVelocity(0.0)
-
-                # Hold stationary for 2.2 s while sampling onboard RGB-D confirmation frames.
+                sweep_offsets_deg = [0.0] + parse_confirm_sweep_angles_deg(max_sweeps=2)
                 best_confirm = None
-                settle_start = robot.getTime()
+                attempt_logs = []
                 confirm_img_name = f"victim_{vid:02d}_confirm.jpg"
-                while robot.step(period_ms) != -1:
-                    now = robot.getTime()
+                victim_zones_all = list(known_victims_xy.values())
+
+                for sweep_idx, offset_deg in enumerate(sweep_offsets_deg):
+                    if robot.getTime() >= nav_deadline_s:
+                        break
+                    # Sample fresh obstacle cloud before evaluating turn sweep safety.
                     g = np.asarray(gps.getValues(), dtype=float)
                     rpy = np.asarray(imu.getRollPitchYaw(), dtype=float)
                     wheels = np.asarray([enc.getValue() for enc in encoders], dtype=float)
                     pose_xyz, yaw = estimator.update(g, rpy, wheels, dt, grid, layers["ground_z_m"])
-                    publish_state("VERIFY_AND_DELIVER", vid)
-                    maybe_record_rover_cams()
-                    elapsed_still = now - settle_start
-                    if elapsed_still >= 0.4 and int(round(elapsed_still * 10)) % 4 == 0:
-                        depth_img = np.asarray(depth_cam.getRangeImage(), dtype=np.float32).reshape(depth_h, depth_w).copy()
-                        bgr = np.frombuffer(rgb_cam.getImage(), dtype=np.uint8).reshape(rgb_h, rgb_w, 4)[:, :, :3].copy()
-                        chk = confirm_victim_onboard(
-                            detector, bgr, depth_img, pose_xyz[:2], yaw, rpy[0], rpy[1],
-                            score_min, victim["mean_enu_m"], victim["covariance_enu"],
+                    layer_ranges = [lidar.getLayerRangeImage(layer) for layer in range(num_layers)]
+                    _, l_enu = extract_lidar_obstacles(
+                        layer_ranges, pose_xyz, (rpy[0], rpy[1], yaw),
+                        grid, layers["ground_z_m"], z_bias=estimator.z_bias_m,
+                    )
+                    d_now = np.asarray(depth_cam.getRangeImage(), dtype=np.float32).reshape(depth_h, depth_w)
+                    _, r_enu, _ = extract_rgbd_obstacles(
+                        d_now, pose_xyz, (rpy[0], rpy[1], yaw),
+                        grid, layers["ground_z_m"], z_bias=estimator.z_bias_m, fov=depth_fov,
+                    )
+                    obs_enu_sweep = (
+                        np.vstack((l_enu, r_enu)) if (len(l_enu) and len(r_enu))
+                        else (l_enu if len(l_enu) else r_enu)
+                    )
+                    desired_yaw = wrap_angle(
+                        math.atan2(target_xy[1] - pose_xyz[1], target_xy[0] - pose_xyz[0])
+                        + math.radians(offset_deg)
+                    )
+                    turn_err = wrap_angle(desired_yaw - yaw)
+                    turn_skipped_reason = None
+                    if abs(turn_err) >= 0.14:
+                        safe_ok, safe_reason = can_turn_in_place_safely(
+                            pose_xyz[:2], yaw, desired_yaw,
+                            onboard_map=onboard_map,
+                            obstacles_enu=obs_enu_sweep,
+                            victim_zones_xy=victim_zones_all,
+                            vctp=vctp,
                         )
-                        if chk["confirmed"] and (best_confirm is None or chk["rover_score"] > best_confirm["rover_score"]):
-                            best_confirm = chk
-                            rgb_cam.saveImage(str(rover_dir / confirm_img_name), 92)
-                    if elapsed_still >= 2.2:
-                        if best_confirm is None:
-                            rgb_cam.saveImage(str(rover_dir / confirm_img_name), 92)
+                        if not safe_ok:
+                            if sweep_idx > 0:
+                                attempt_logs.append(dict(
+                                    sweep_idx=sweep_idx,
+                                    offset_deg=offset_deg,
+                                    skipped=True,
+                                    skip_reason=safe_reason,
+                                ))
+                                continue
+                            turn_skipped_reason = safe_reason
+                        else:
+                            face_deadline = min(nav_deadline_s, robot.getTime() + 4.5)
+                            while robot.step(period_ms) != -1 and robot.getTime() < face_deadline:
+                                g = np.asarray(gps.getValues(), dtype=float)
+                                rpy = np.asarray(imu.getRollPitchYaw(), dtype=float)
+                                wheels = np.asarray([enc.getValue() for enc in encoders], dtype=float)
+                                pose_xyz, yaw = estimator.update(g, rpy, wheels, dt, grid, layers["ground_z_m"])
+                                err = wrap_angle(desired_yaw - yaw)
+                                if abs(err) < 0.14:
+                                    break
+                                w_turn = float(np.clip(1.6 * err, -0.75, 0.75))
+                                l_r, r_r = wheel_velocities_rad_s(0.0, w_turn)
+                                motors[0].setVelocity(l_r)
+                                motors[1].setVelocity(r_r)
+                                publish_state("FACE_VICTIM", vid)
+                                maybe_record_rover_cams()
+
+                    for motor in motors:
+                        motor.setVelocity(0.0)
+
+                    # Hold stationary until settled and sample fresh RGB-D confirmation frames.
+                    settle_start = robot.getTime()
+                    still_s = 0.0
+                    min_hold_s = 2.2 if sweep_idx == 0 else 1.2
+                    max_hold_s = 3.2 if sweep_idx == 0 else 2.2
+                    sweep_best_chk = None
+                    sampled_frames = 0
+                    while robot.step(period_ms) != -1:
+                        now = robot.getTime()
+                        for motor in motors:
+                            motor.setVelocity(0.0)
+                        g = np.asarray(gps.getValues(), dtype=float)
+                        rpy = np.asarray(imu.getRollPitchYaw(), dtype=float)
+                        wheels = np.asarray([enc.getValue() for enc in encoders], dtype=float)
+                        pose_xyz, yaw = estimator.update(g, rpy, wheels, dt, grid, layers["ground_z_m"])
+                        if abs(estimator.speed_mps) < 0.03 and abs(estimator.yaw_rate_rad_s) < 0.08:
+                            still_s += dt
+                        else:
+                            still_s = 0.0
+                        publish_state("VERIFY_AND_DELIVER", vid)
+                        maybe_record_rover_cams()
+                        elapsed_hold = now - settle_start
+                        if still_s >= 0.4 and int(round(still_s * 10)) % 4 == 0:
+                            depth_img = np.asarray(depth_cam.getRangeImage(), dtype=np.float32).reshape(depth_h, depth_w).copy()
+                            bgr = np.frombuffer(rgb_cam.getImage(), dtype=np.uint8).reshape(rgb_h, rgb_w, 4)[:, :, :3].copy()
+                            chk = confirm_victim_onboard(
+                                detector, bgr, depth_img, pose_xyz[:2], yaw, rpy[0], rpy[1],
+                                score_min, victim["mean_enu_m"], victim["covariance_enu"],
+                                frame_age_s=0.0, stationary_s=still_s,
+                                radius_95_m=victim.get("radius_95_m"),
+                            )
+                            sampled_frames += 1
+                            if sweep_best_chk is None or (chk["confirmed"] and not sweep_best_chk["confirmed"]) or (
+                                (chk.get("raw_max_score") or -1.0) > (sweep_best_chk.get("raw_max_score") or -1.0)
+                            ):
+                                sweep_best_chk = chk
+                            if chk["confirmed"] and (best_confirm is None or chk["rover_score"] > best_confirm["rover_score"]):
+                                best_confirm = chk
+                                rgb_cam.saveImage(str(rover_dir / confirm_img_name), 92)
+                        # Ensure >= 1.8 s true stationary settle before delivery when confirmed.
+                        if best_confirm is not None and still_s >= 1.8:
+                            break
+                        if best_confirm is None and (still_s >= min_hold_s or elapsed_hold >= max_hold_s):
+                            break
+                        if now >= nav_deadline_s:
+                            break
+
+                    attempt_logs.append(dict(
+                        sweep_idx=sweep_idx,
+                        offset_deg=offset_deg,
+                        skipped=False,
+                        turn_skipped_reason=turn_skipped_reason,
+                        settled_s=round(still_s, 3),
+                        sampled_frames=sampled_frames,
+                        confirmed=bool(sweep_best_chk and sweep_best_chk["confirmed"]),
+                        reject_reason=(sweep_best_chk or {}).get("reject_reason", "NO_SETTLED_FRAME"),
+                        raw_max_score=(sweep_best_chk or {}).get("raw_max_score"),
+                        nearest_det_dist_m=(sweep_best_chk or {}).get("nearest_det_dist_m"),
+                        standoff_m=(sweep_best_chk or {}).get("standoff_m"),
+                        checked_yaw_rad=(sweep_best_chk or {}).get("checked_yaw_rad"),
+                        diagnostics=(sweep_best_chk or {}).get("diagnostics"),
+                    ))
+                    if best_confirm is not None:
                         break
+
+                if best_confirm is None:
+                    rgb_cam.saveImage(str(rover_dir / confirm_img_name), 92)
 
                 now = robot.getTime()
-                sources = ["rover", "uav"] if (best_confirm and best_confirm["confirmed"]) else ["uav"]
-                report_xy = best_confirm["fused_xy_m"] if best_confirm else victim["mean_enu_m"]
-                report_cov = best_confirm["fused_cov_enu"] if best_confirm else victim["covariance_enu"]
-                report_event = dict(
-                    type="report",
-                    track_id=vid,
-                    timestamp_s=round(now, 3),
-                    xy=report_xy,
-                    covariance=report_cov,
-                    score=best_confirm["rover_score"] if best_confirm else victim["max_score"],
-                    sources=sources,
-                    evidence=f"rover/{confirm_img_name}",
-                    aerial_evidence=victim["evidence"][:2],
+                outcome = resolve_confirmation_outcome(
+                    victim=victim,
+                    best_confirm=best_confirm,
+                    cargo_before=cargo,
+                    now_s=now,
+                    rover_est_xy=estimator.xyz[:2],
+                    approach_xy=chosen["approach_xy_m"],
+                    confirm_img_rel=f"rover/{confirm_img_name}",
+                    attempt_logs=attempt_logs,
                 )
-                cargo = max(0, cargo - 1)
-                delivery_event = dict(
-                    type="delivery",
-                    track_id=vid,
-                    timestamp_s=round(now + 0.1, 3),
-                    estimated_xy=[round(float(estimator.xyz[0]), 4), round(float(estimator.xyz[1]), 4)],
-                    approach_xy_m=chosen["approach_xy_m"],
-                    cargo_remaining=cargo,
-                    sources=sources,
-                )
-                rescue_events.extend([report_event, delivery_event])
-                known_victims_xy[vid] = list(report_xy)
+                cargo = outcome["cargo_remaining"]
+                rescue_events.extend(outcome["events"])
+                known_victims_xy[vid] = list(outcome["report_xy"])
                 onboard_map.mark_no_runover_zone(
-                    report_xy,
-                    radius_m=0.68,
+                    outcome["report_xy"],
+                    radius_m=VICTIM_NO_RUNOVER_RADIUS_M,
                     keep_clear_xy=estimator.xyz[:2],
                     keep_clear_radius_m=0.50,
                 )
-                publish_state("DELIVERED", vid)
+                publish_state("DELIVERED" if outcome["delivered"] else "UNVERIFIED_SKIP", vid)
                 for _ in range(3):
                     robot.step(period_ms)
 
                 leg_records.append(dict(
                     victim_candidate_id=vid,
-                    status="DELIVERED",
+                    status=outcome["leg_status"],
+                    confirm_token=outcome["confirm_token"],
+                    skip_reason=outcome["skip_reason"],
                     planner=chosen["planner"],
                     approach_xy_m=chosen["approach_xy_m"],
                     standoff_m=chosen["standoff_m"],
                     route_length_m=round(chosen["route_length_m"], 3),
                     leg_duration_s=round(now - leg_start_s, 3),
-                    reported_xy_enu_m=report_xy,
-                    sources=sources,
-                    onboard_confirmed=bool(best_confirm and best_confirm["confirmed"]),
+                    reported_xy_enu_m=outcome["report_xy"],
+                    sources=outcome["sources"],
+                    onboard_confirmed=bool(outcome["delivered"]),
                     onboard_score=best_confirm["rover_score"] if best_confirm else None,
+                    cargo_remaining=cargo,
+                    confirm_attempts=attempt_logs,
                     vctp_audit=chosen.get("vctp_audit"),
                 ))
-                print(
-                    f"[Map rover] Reported & delivered to candidate #{vid} at t={now:.1f}s "
-                    f"(sources={sources}, cargo_left={cargo}).",
-                    flush=True,
-                )
+                if outcome["delivered"]:
+                    print(
+                        f"[Map rover] Confirmed & delivered to candidate #{vid} at t={now:.1f}s "
+                        f"(token={outcome['confirm_token']}, score={best_confirm['rover_score']}, cargo_left={cargo}).",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[Map rover] Unverified candidate #{vid} skipped at t={now:.1f}s "
+                        f"(reason={outcome['skip_reason']}, cargo_preserved={cargo}).",
+                        flush=True,
+                    )
         finally:
             for motor in motors:
                 motor.setVelocity(0.0)
+
+    delivered_cnt = sum(1 for r in leg_records if r["status"] == "DELIVERED")
+    unverified_cnt = sum(1 for r in leg_records if r["status"] == "UNVERIFIED_SKIP")
+    if overall_status == "COMPLETED" and unverified_cnt > 0 and cargo > 0:
+        overall_status = "MISSION_PARTIAL" if delivered_cnt > 0 else "STOPPED_SAFE"
+        if stop_reason is None:
+            stop_reason = f"UNVERIFIED_CANDIDATES_SKIPPED(count={unverified_cnt}, cargo_left={cargo})"
 
     local_policy_stats = experiment.close(overall_status) if experiment else dict(policy="rule")
     status_payload = dict(
@@ -887,8 +992,10 @@ def run_rescue_mission(robot, folder, settings, grid, states, layers, map_file, 
         end_time_s=round(float(robot.getTime()), 3),
         final_pose_est_xy=[round(float(estimator.xyz[0]), 4), round(float(estimator.xyz[1]), 4)],
         aerial_candidates_total=len(victims_doc.get("candidates", [])),
-        delivered_count=sum(1 for r in leg_records if r["status"] == "DELIVERED"),
+        delivered_count=delivered_cnt,
+        unverified_skip_count=unverified_cnt,
         cargo_remaining=cargo,
+        clearing_mode=onboard_map.clearing_mode,
         replan_count=total_replans,
         lidar_detection_frames=total_lidar_frames,
         rgbd_detection_frames=total_rgbd_frames,

@@ -523,41 +523,69 @@ class RoverMissionCore:
             rover_detections=0,
         )
         cross_view = bool(fused.get("confirmed"))
-        report_evt = dict(
-            time_s=round(float(now_s), 3),
-            type="report",
-            victim_id=cand["id"],
-            xy_enu_m=fused["fused_xy_m"],
-            cross_view=cross_view,
-            aerial_score=cand.get("mean_score"),
-            rover_score=fused.get("rover_score"),
-            rover_pose_xy_m=[round(float(pose_xyz[0]), 4), round(float(pose_xyz[1]), 4)],
-            settled_s=round(float(self.confirm_settle_s), 2),
-        )
-        delivery_evt = dict(
-            time_s=round(float(now_s), 3),
-            type="delivery",
-            victim_id=cand["id"],
-            victim_xy_m=fused["fused_xy_m"],
-            rover_xy_m=[round(float(pose_xyz[0]), 4), round(float(pose_xyz[1]), 4)],
-            rover_yaw_rad=round(float(rpy_est[2]), 4),
-            settled_s=round(float(self.confirm_settle_s), 2),
-        )
-        self.rescue_events.extend([report_evt, delivery_evt])
-        self.completed_legs.append(dict(
-            victim_id=cand["id"],
-            planner=self.current_leg.get("planner"),
-            route_length_m=round(float(self.current_leg["route_length_m"]), 3),
-            cross_view=cross_view,
-            fused_xy_m=fused["fused_xy_m"],
-            settled_s=round(float(self.confirm_settle_s), 2),
-        ))
+        if cross_view:
+            confirm_token = f"confirm_v{cand['id']}_{round(float(now_s), 2)}"
+            report_evt = dict(
+                time_s=round(float(now_s), 3),
+                type="report",
+                victim_id=cand["id"],
+                confirm_token=confirm_token,
+                onboard_confirmed=True,
+                xy_enu_m=fused["fused_xy_m"],
+                cross_view=True,
+                aerial_score=cand.get("mean_score"),
+                rover_score=fused.get("rover_score"),
+                rover_pose_xy_m=[round(float(pose_xyz[0]), 4), round(float(pose_xyz[1]), 4)],
+                settled_s=round(float(self.confirm_settle_s), 2),
+            )
+            delivery_evt = dict(
+                time_s=round(float(now_s), 3),
+                type="delivery",
+                victim_id=cand["id"],
+                confirm_token=confirm_token,
+                onboard_confirmed=True,
+                victim_xy_m=fused["fused_xy_m"],
+                rover_xy_m=[round(float(pose_xyz[0]), 4), round(float(pose_xyz[1]), 4)],
+                rover_yaw_rad=round(float(rpy_est[2]), 4),
+                settled_s=round(float(self.confirm_settle_s), 2),
+            )
+            self.rescue_events.extend([report_evt, delivery_evt])
+            self.completed_legs.append(dict(
+                victim_id=cand["id"],
+                status="DELIVERED",
+                confirm_token=confirm_token,
+                planner=self.current_leg.get("planner"),
+                route_length_m=round(float(self.current_leg["route_length_m"]), 3),
+                cross_view=True,
+                fused_xy_m=fused["fused_xy_m"],
+                settled_s=round(float(self.confirm_settle_s), 2),
+            ))
+            print(
+                f"[ROS2 Rover] Victim #{cand['id']} confirmed & delivered! "
+                f"fused={fused['fused_xy_m']} settled={self.confirm_settle_s:.2f}s",
+                flush=True,
+            )
+        else:
+            unverified_evt = dict(
+                time_s=round(float(now_s), 3),
+                type="unverified_report",
+                victim_id=cand["id"],
+                confirm_token=None,
+                onboard_confirmed=False,
+                xy_enu_m=fused["fused_xy_m"],
+                cross_view=False,
+                aerial_score=cand.get("mean_score"),
+                rover_score=None,
+                skip_reason=fused.get("reject_reason", "ONBOARD_UNCONFIRMED"),
+                rover_pose_xy_m=[round(float(pose_xyz[0]), 4), round(float(pose_xyz[1]), 4)],
+                settled_s=round(float(self.confirm_settle_s), 2),
+            )
+            self.rescue_events.append(unverified_evt)
+            print(
+                f"[ROS2 Rover] Victim #{cand['id']} unverified onboard -> skipped (cargo preserved).",
+                flush=True,
+            )
         _write_json_atomic(self.rover_dir / "events.json", self.rescue_events)
-        print(
-            f"[ROS2 Rover] Victim #{cand['id']} delivered! cross_view={cross_view} "
-            f"fused={fused['fused_xy_m']} settled={self.confirm_settle_s:.2f}s",
-            flush=True,
-        )
         self._start_next_rescue_leg(pose_xyz[:2], rpy_est[2], now_s)
         return 0.0, 0.0, self.finished
 

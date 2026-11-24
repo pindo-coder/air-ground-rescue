@@ -39,6 +39,12 @@ BELLY_OFFSETS_BODY = np.array([
     for by in (-0.14, 0.0, 0.14)
 ], dtype=float)
 
+ALL_OFFSETS_BODY = np.vstack((WHEEL_OFFSETS_BODY, BELLY_OFFSETS_BODY))
+
+
+def _wrap_angle(angle: float) -> float:
+    return (angle + math.pi) % (2.0 * math.pi) - math.pi
+
 
 @dataclass(frozen=True)
 class VctpResult:
@@ -297,4 +303,286 @@ class VctpChecker:
             all_four_wheels_same_coarse_cell_count=same_coarse,
             all_four_wheels_distinct_fine_cells_count=distinct_fine,
             first_failure=first_failure,
+        )
+
+    def check_poses_batch(self, xs, ys, yaws):
+        """Vectorized, uncached batch VCTP check mathematically identical to `check_pose`."""
+        xs = np.asarray(xs, dtype=float).ravel()
+        ys = np.asarray(ys, dtype=float).ravel()
+        yaws = np.asarray(yaws, dtype=float).ravel()
+        n = len(xs)
+        if n == 0:
+            empty_b = np.zeros(0, dtype=bool)
+            empty_f = np.zeros(0, dtype=float)
+            return dict(
+                is_pass=empty_b, is_fail=empty_b, is_unknown=empty_b,
+                pitch_deg=empty_f, roll_deg=empty_f, wheel_twist_m=empty_f,
+                max_wheel_step_m=empty_f, max_belly_protrusion_m=empty_f,
+            )
+
+        c = np.cos(yaws)[:, None]
+        s = np.sin(yaws)[:, None]
+        ox = ALL_OFFSETS_BODY[None, :, 0]
+        oy = ALL_OFFSETS_BODY[None, :, 1]
+        px = xs[:, None] + ox * c - oy * s
+        py = ys[:, None] + ox * s + oy * c
+
+        pts = np.column_stack((px.ravel(), py.ravel()))
+        z_all = self.surface.sample_z(pts).reshape(n, len(ALL_OFFSETS_BODY))
+        zw = z_all[:, :4]
+        zb = z_all[:, 4:]
+
+        is_unknown = (~np.isfinite(zw).all(axis=1)) | (np.count_nonzero(~np.isfinite(zb), axis=1) > 1)
+        z_fl, z_fr, z_rl, z_rr = zw[:, 0], zw[:, 1], zw[:, 2], zw[:, 3]
+        plane_c = 0.25 * (z_fl + z_fr + z_rl + z_rr)
+        dz_dx = ((z_fl + z_fr) - (z_rl + z_rr)) / (4.0 * HALF_WHEELBASE_M)
+        dz_dy = ((z_fl + z_rl) - (z_fr + z_rr)) / (4.0 * HALF_TRACK_M)
+
+        pitch_deg = np.degrees(-np.arctan(dz_dx))
+        roll_deg = np.degrees(np.arctan(dz_dy))
+        wheel_twist_m = 0.25 * np.abs((z_fl + z_rr) - (z_fr + z_rl))
+        max_wheel_step_m = np.maximum.reduce([
+            np.abs(z_fl - z_rl),
+            np.abs(z_fr - z_rr),
+            np.abs(z_fl - z_fr),
+            np.abs(z_rl - z_rr),
+        ])
+
+        plane_belly = (
+            plane_c[:, None]
+            + BELLY_OFFSETS_BODY[None, :, 0] * dz_dx[:, None]
+            + BELLY_OFFSETS_BODY[None, :, 1] * dz_dy[:, None]
+        )
+        valid_b = np.isfinite(zb)
+        with np.errstate(invalid="ignore"):
+            protrusions = np.where(valid_b, zb - plane_belly, -np.inf)
+            max_belly_protrusion_m = np.where(
+                np.any(valid_b, axis=1), np.max(protrusions, axis=1), 0.0
+            )
+            is_fail = (~is_unknown) & (
+                (np.abs(pitch_deg) > self.max_pitch_deg)
+                | (np.abs(roll_deg) > self.max_roll_deg)
+                | (wheel_twist_m > self.max_wheel_twist_m)
+                | (max_wheel_step_m > self.max_wheel_step_m)
+                | (max_belly_protrusion_m > self.max_belly_protrusion_m)
+            )
+        is_pass = (~is_unknown) & (~is_fail)
+        return dict(
+            is_pass=is_pass,
+            is_fail=is_fail,
+            is_unknown=is_unknown,
+            pitch_deg=pitch_deg,
+            roll_deg=roll_deg,
+            wheel_twist_m=wheel_twist_m,
+            max_wheel_step_m=max_wheel_step_m,
+            max_belly_protrusion_m=max_belly_protrusion_m,
+        )
+
+    def audit_yaw_sweep(self, x, y, yaw_from, yaw_to, max_yaw_step_rad=math.radians(7.5)):
+        """Uncached VCTP audit of an in-place turn sweep from `yaw_from` to `yaw_to`."""
+        dyaw = _wrap_angle(float(yaw_to) - float(yaw_from))
+        steps = max(1, int(math.ceil(abs(dyaw) / max(float(max_yaw_step_rad), 1e-3))))
+        yaws = np.array([_wrap_angle(float(yaw_from) + dyaw * (k / steps)) for k in range(steps + 1)], dtype=float)
+        xs = np.full(len(yaws), float(x), dtype=float)
+        ys = np.full(len(yaws), float(y), dtype=float)
+        batch = self.check_poses_batch(xs, ys, yaws)
+        fails = int(np.count_nonzero(batch["is_fail"]))
+        unknowns = int(np.count_nonzero(batch["is_unknown"]))
+        passes = int(np.count_nonzero(batch["is_pass"]))
+        first_failure = None
+        bad = np.flatnonzero(~batch["is_pass"])
+        if bad.size:
+            bi = int(bad[0])
+            res = self.check_pose(xs[bi], ys[bi], yaws[bi])
+            first_failure = dict(
+                index=bi,
+                kind="yaw_sweep",
+                xy_m=[round(float(x), 4), round(float(y), 4)],
+                yaw_rad=round(float(yaws[bi]), 4),
+                status=res.status,
+                reason=res.reason,
+            )
+        return dict(
+            all_passed=bool(passes == len(yaws)),
+            checked_poses=len(yaws),
+            pass_count=passes,
+            fail_count=fails,
+            unknown_count=unknowns,
+            first_failure=first_failure,
+        )
+
+    def audit_path_and_sweep(self, route_xy, yaws=None, start_yaw=None,
+                             max_trans_step_m=0.0625, max_yaw_step_rad=math.radians(7.5)):
+        """Uncached dense PATH + SWEEP VCTP audit covering <= half-fine-cell transitions and turns."""
+        pts = np.asarray(route_xy, dtype=float)
+        if pts.ndim != 2 or len(pts) == 0:
+            return dict(
+                surface_source=self.surface.source,
+                fine_resolution_m=self.surface.fine_grid.resolution,
+                uncached=True,
+                checked_poses=0,
+                path_poses=0,
+                sweep_poses=0,
+                pass_count=0,
+                fail_count=0,
+                unknown_count=0,
+                pass_rate=0.0,
+                all_passed=False,
+                first_failure=dict(kind="empty", reason="EMPTY_ROUTE"),
+                failed_xy_m=[],
+                unknown_xy_m=[],
+            )
+
+        step_m = min(float(max_trans_step_m), 0.5 * float(self.surface.fine_grid.resolution))
+        step_m = max(step_m, 1e-3)
+        yaw_step = max(float(max_yaw_step_rad), 1e-3)
+
+        xs_list, ys_list, yaws_list, kinds_list = [], [], [], []
+
+        def add_pose(px, py, pyaw, kind):
+            xs_list.append(float(px))
+            ys_list.append(float(py))
+            yaws_list.append(_wrap_angle(float(pyaw)))
+            kinds_list.append(kind)
+
+        def add_sweep(px, py, yaw_a, yaw_b, kind):
+            dy = _wrap_angle(float(yaw_b) - float(yaw_a))
+            n_s = max(1, int(math.ceil(abs(dy) / yaw_step)))
+            for k in range(n_s + 1):
+                add_pose(px, py, float(yaw_a) + dy * (k / n_s), kind)
+
+        if yaws is not None:
+            yaw_arr = np.asarray(yaws, dtype=float).ravel()
+            if len(yaw_arr) != len(pts):
+                raise ValueError("yaws length must match route_xy length.")
+            first_yaw = float(yaw_arr[0])
+            if start_yaw is not None and abs(_wrap_angle(first_yaw - float(start_yaw))) > 1e-4:
+                add_sweep(pts[0, 0], pts[0, 1], float(start_yaw), first_yaw, "entry_sweep")
+            else:
+                add_pose(pts[0, 0], pts[0, 1], first_yaw, "path")
+
+            for i in range(len(pts) - 1):
+                p0, p1 = pts[i], pts[i + 1]
+                y0, y1 = float(yaw_arr[i]), float(yaw_arr[i + 1])
+                dist = float(math.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+                dy = _wrap_angle(y1 - y0)
+                if dist <= 1e-6:
+                    if abs(dy) > 1e-4:
+                        add_sweep(p0[0], p0[1], y0, y1, "turn_sweep")
+                    continue
+                n_steps = max(1, int(math.ceil(dist / step_m)), int(math.ceil(abs(dy) / yaw_step)))
+                for k in range(1, n_steps + 1):
+                    frac = k / n_steps
+                    add_pose(
+                        p0[0] + frac * (p1[0] - p0[0]),
+                        p0[1] + frac * (p1[1] - p0[1]),
+                        y0 + frac * dy,
+                        "path",
+                    )
+        else:
+            # Compute segment headings from polyline geometry.
+            seg_headings = []
+            for i in range(len(pts) - 1):
+                dx = float(pts[i + 1, 0] - pts[i, 0])
+                dy = float(pts[i + 1, 1] - pts[i, 1])
+                if math.hypot(dx, dy) > 1e-6:
+                    seg_headings.append((i, math.atan2(dy, dx)))
+
+            if not seg_headings:
+                init_yaw = float(start_yaw) if start_yaw is not None else 0.0
+                add_pose(pts[0, 0], pts[0, 1], init_yaw, "path")
+            else:
+                first_seg_yaw = seg_headings[0][1]
+                if start_yaw is not None and abs(_wrap_angle(first_seg_yaw - float(start_yaw))) > 1e-4:
+                    add_sweep(pts[0, 0], pts[0, 1], float(start_yaw), first_seg_yaw, "entry_sweep")
+                else:
+                    add_pose(pts[0, 0], pts[0, 1], first_seg_yaw, "path")
+
+                prev_yaw = first_seg_yaw
+                for i, seg_yaw in seg_headings:
+                    p0, p1 = pts[i], pts[i + 1]
+                    if abs(_wrap_angle(seg_yaw - prev_yaw)) > 1e-4:
+                        add_sweep(p0[0], p0[1], prev_yaw, seg_yaw, "corner_sweep")
+                    dist = float(math.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+                    n_steps = max(1, int(math.ceil(dist / step_m)))
+                    for k in range(1, n_steps + 1):
+                        frac = k / n_steps
+                        add_pose(
+                            p0[0] + frac * (p1[0] - p0[0]),
+                            p0[1] + frac * (p1[1] - p0[1]),
+                            seg_yaw,
+                            "path",
+                        )
+                    prev_yaw = seg_yaw
+
+        xs = np.asarray(xs_list, dtype=float)
+        ys = np.asarray(ys_list, dtype=float)
+        yaw_vec = np.asarray(yaws_list, dtype=float)
+        batch = self.check_poses_batch(xs, ys, yaw_vec)
+
+        n = len(xs)
+        passes = int(np.count_nonzero(batch["is_pass"]))
+        fails = int(np.count_nonzero(batch["is_fail"]))
+        unknowns = int(np.count_nonzero(batch["is_unknown"]))
+        sweep_poses = sum(1 for k in kinds_list if "sweep" in k)
+        path_poses = n - sweep_poses
+
+        first_failure = None
+        failed_xy = []
+        unknown_xy = []
+        bad_indices = np.flatnonzero(~batch["is_pass"])
+        if bad_indices.size:
+            bi = int(bad_indices[0])
+            res = self.check_pose(xs[bi], ys[bi], yaw_vec[bi])
+            first_failure = dict(
+                index=bi,
+                kind=kinds_list[bi],
+                xy_m=[round(float(xs[bi]), 4), round(float(ys[bi]), 4)],
+                yaw_rad=round(float(yaw_vec[bi]), 4),
+                status=res.status,
+                reason=res.reason,
+            )
+            seen_f = set()
+            seen_u = set()
+            for idx in bad_indices:
+                cell_key = (int(math.floor((ys[idx] - self.surface._oy) * self.surface._inv_res)),
+                            int(math.floor((xs[idx] - self.surface._ox) * self.surface._inv_res)))
+                if batch["is_fail"][idx]:
+                    if cell_key not in seen_f:
+                        seen_f.add(cell_key)
+                        failed_xy.append([round(float(xs[idx]), 4), round(float(ys[idx]), 4)])
+                else:
+                    if cell_key not in seen_u:
+                        seen_u.add(cell_key)
+                        unknown_xy.append([round(float(xs[idx]), 4), round(float(ys[idx]), 4)])
+
+        valid_metrics = np.isfinite(batch["pitch_deg"])
+        max_pitch = float(np.max(np.abs(batch["pitch_deg"][valid_metrics]))) if np.any(valid_metrics) else 0.0
+        max_roll = float(np.max(np.abs(batch["roll_deg"][valid_metrics]))) if np.any(valid_metrics) else 0.0
+        max_twist = float(np.max(batch["wheel_twist_m"][valid_metrics])) if np.any(valid_metrics) else 0.0
+        max_step = float(np.max(batch["max_wheel_step_m"][valid_metrics])) if np.any(valid_metrics) else 0.0
+        max_protrusion = float(np.max(batch["max_belly_protrusion_m"][valid_metrics])) if np.any(valid_metrics) else 0.0
+
+        return dict(
+            surface_source=self.surface.source,
+            fine_resolution_m=self.surface.fine_grid.resolution,
+            uncached=True,
+            audit_step_m=round(step_m, 4),
+            audit_yaw_step_deg=round(math.degrees(yaw_step), 2),
+            checked_poses=n,
+            path_poses=path_poses,
+            sweep_poses=sweep_poses,
+            pass_count=passes,
+            fail_count=fails,
+            unknown_count=unknowns,
+            pass_rate=round(passes / n, 4),
+            all_passed=bool(passes == n),
+            max_abs_pitch_deg=round(max_pitch, 2),
+            max_abs_roll_deg=round(max_roll, 2),
+            max_wheel_twist_m=round(max_twist, 4),
+            max_wheel_step_m=round(max_step, 4),
+            max_belly_protrusion_m=round(max_protrusion, 4),
+            first_failure=first_failure,
+            failed_xy_m=failed_xy,
+            unknown_xy_m=unknown_xy,
         )

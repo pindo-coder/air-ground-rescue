@@ -12,7 +12,15 @@ for rel in ("controllers/uav_mapper", "controllers/uav_map_rover", "controllers/
         sys.path.insert(0, p)
 
 from aerial_victims import AerialVictimTracker
-from rescue_mission import confirm_victim_onboard, plan_next_victim, select_victim_approach_point
+from rescue_mission import (
+    VICTIM_NO_RUNOVER_RADIUS_M,
+    can_turn_in_place_safely,
+    confirm_victim_onboard,
+    parse_confirm_sweep_angles_deg,
+    plan_next_victim,
+    resolve_confirmation_outcome,
+    select_victim_approach_point,
+)
 from route_tracker import OnboardObstacleMap
 from survey_map import BLOCKED, FREE, Grid, UNKNOWN
 from vctp import FineTerrainSurface, VctpChecker
@@ -213,14 +221,134 @@ class TestUavRescue(unittest.TestCase):
         min_dist_to_a = float(np.min(np.linalg.norm(route_b - np.asarray(victim_a), axis=1)))
         self.assertGreaterEqual(min_dist_to_a, 0.85)
 
-        # Protected onboard victim zone must not be erased by dynamic-obstacle stale clearing.
+        # Protected onboard victim zone must not be erased by empty/occluded observations.
         omap = OnboardObstacleMap(grid, states, np.zeros(grid.shape, dtype=float), cost, rover_radius_m=0.35)
-        added = omap.mark_no_runover_zone(victim_a, radius_m=0.68, keep_clear_xy=leg_a["approach_xy_m"], keep_clear_radius_m=0.50)
+        added = omap.mark_no_runover_zone(victim_a, radius_m=VICTIM_NO_RUNOVER_RADIUS_M, keep_clear_xy=leg_a["approach_xy_m"], keep_clear_radius_m=0.50)
         self.assertGreater(added, 0)
         empty = np.empty((0, 2), dtype=float)
         for _ in range(30):
             omap.update(leg_a["approach_xy_m"], empty, empty)
         self.assertTrue(omap.fine_onboard_blocked[omap.fine_grid.cell(victim_a)])
+
+    def test_confirmation_gate_preserves_cargo_on_fake_candidate_and_binds_delivery_token(self):
+        victim = dict(
+            id=4, mean_enu_m=[3.58, 3.06], covariance_enu=[[0.07, 0.0], [0.0, 0.11]],
+            views=2, max_score=0.515, radius_95_m=0.92, evidence=["frames/078.jpg"],
+        )
+        # 1) Unconfirmed fake candidate: zero deliveries, cargo preserved unchanged.
+        miss = resolve_confirmation_outcome(
+            victim, best_confirm=None, cargo_before=3, now_s=120.0,
+            rover_est_xy=[2.4, 3.0], approach_xy=[2.25, 3.0],
+            confirm_img_rel="rover/victim_04_confirm.jpg",
+            attempt_logs=[dict(sweep_idx=0, reject_reason="NO_DETECTION", raw_max_score=None)],
+        )
+        self.assertFalse(miss["delivered"])
+        self.assertEqual(miss["leg_status"], "UNVERIFIED_SKIP")
+        self.assertEqual(miss["cargo_remaining"], 3)
+        self.assertEqual([e["type"] for e in miss["events"]], ["unverified_report"])
+        self.assertIsNone(miss["confirm_token"])
+
+        # 2) Confirmed candidate: exactly 1 report + 1 delivery sharing confirm_token, cargo decremented by 1.
+        good_det = _FakeDetector([
+            dict(mean=np.array([3.62, 3.04]), cov=np.diag([0.05, 0.05]), score=0.72, depth=1.30)
+        ])
+        chk = confirm_victim_onboard(
+            good_det, None, None, pose_xy=(2.3, 3.06), yaw=0.0, roll=0.0, pitch=0.0,
+            score_min=0.35, victim_mean_enu=victim["mean_enu_m"], victim_cov_enu=victim["covariance_enu"],
+            frame_age_s=0.05, stationary_s=0.6, radius_95_m=victim["radius_95_m"],
+        )
+        self.assertTrue(chk["confirmed"])
+        self.assertEqual(chk["reject_reason"], "OK")
+        hit = resolve_confirmation_outcome(
+            victim, best_confirm=chk, cargo_before=3, now_s=125.0,
+            rover_est_xy=[2.3, 3.06], approach_xy=[2.25, 3.0],
+            confirm_img_rel="rover/victim_04_confirm.jpg",
+        )
+        self.assertTrue(hit["delivered"])
+        self.assertEqual(hit["leg_status"], "DELIVERED")
+        self.assertEqual(hit["cargo_remaining"], 2)
+        self.assertEqual([e["type"] for e in hit["events"]], ["report", "delivery"])
+        self.assertEqual(hit["events"][0]["confirm_token"], hit["events"][1]["confirm_token"])
+        self.assertTrue(hit["events"][1]["onboard_confirmed"])
+
+        # 3) Stale or unsettled frames must be rejected with explicit diagnostic reasons.
+        stale = confirm_victim_onboard(
+            good_det, None, None, pose_xy=(2.3, 3.06), yaw=0.0, roll=0.0, pitch=0.0,
+            score_min=0.35, victim_mean_enu=victim["mean_enu_m"], victim_cov_enu=victim["covariance_enu"],
+            frame_age_s=0.60, max_frame_age_s=0.30, stationary_s=0.8,
+        )
+        self.assertFalse(stale["confirmed"])
+        self.assertEqual(stale["reject_reason"], "STALE_FRAME")
+        unsettled = confirm_victim_onboard(
+            good_det, None, None, pose_xy=(2.3, 3.06), yaw=0.0, roll=0.0, pitch=0.0,
+            score_min=0.35, victim_mean_enu=victim["mean_enu_m"], victim_cov_enu=victim["covariance_enu"],
+            frame_age_s=0.0, stationary_s=0.1, min_stationary_s=0.4,
+        )
+        self.assertFalse(unsettled["confirmed"])
+        self.assertEqual(unsettled["reject_reason"], "NOT_SETTLED")
+
+    def test_turn_sweep_safety_and_priority_tiers(self):
+        grid = Grid(origin=np.array([0.0, 0.0]), resolution=0.5, shape=(24, 24))
+        states = np.full(grid.shape, FREE, dtype=np.int8)
+        cost = np.ones(grid.shape, dtype=float)
+        fine_grid = Grid(origin=grid.origin, resolution=0.125, shape=(grid.shape[0] * 4, grid.shape[1] * 4))
+        fine_z = np.zeros(fine_grid.shape, dtype=float)
+        vctp = VctpChecker(FineTerrainSurface(fine_grid, fine_z, grid, states))
+        omap = OnboardObstacleMap(grid, states, np.zeros(grid.shape), cost, rover_radius_m=0.40)
+
+        ok, _ = can_turn_in_place_safely([4.0, 4.0], 0.0, 0.4, onboard_map=omap, vctp=vctp)
+        self.assertTrue(ok)
+        # Obstacle inside 0.36 m sweep circle must reject in-place turn.
+        ok_obs, reason_obs = can_turn_in_place_safely(
+            [4.0, 4.0], 0.0, 0.4, onboard_map=omap, obstacles_enu=np.array([[4.25, 4.0]]), vctp=vctp,
+        )
+        self.assertFalse(ok_obs)
+        self.assertIn("SWEEP_OBSTACLE_TOO_CLOSE", reason_obs)
+        # Victim inside 0.65 + 0.254 m corner envelope must reject in-place turn.
+        ok_vic, reason_vic = can_turn_in_place_safely(
+            [4.0, 4.0], 0.0, 0.4, onboard_map=omap, victim_zones_xy=[[4.80, 4.0]], vctp=vctp,
+        )
+        self.assertFalse(ok_vic)
+        self.assertIn("SWEEP_VICTIM_ZONE_MARGIN", reason_vic)
+        # Fine bump hit during yaw sweep must be caught by uncached VCTP sweep check.
+        fine_z_bump = fine_z.copy()
+        fine_z_bump[fine_grid.cell((4.20, 4.08))] = 0.28
+        vctp_bump = VctpChecker(FineTerrainSurface(fine_grid, fine_z_bump, grid, states))
+        ok_vctp, reason_vctp = can_turn_in_place_safely([4.0, 4.0], 0.0, 0.45, onboard_map=omap, vctp=vctp_bump)
+        self.assertFalse(ok_vctp)
+        self.assertIn("SWEEP_VCTP_", reason_vctp)
+
+        # High-support multi-view candidate must be scheduled ahead of closer marginal 2-view clue.
+        candidates = [
+            dict(id=1, mean_enu_m=[8.5, 6.0], covariance_enu=[[0.2, 0.0], [0.0, 0.2]], views=10, max_score=0.72),
+            dict(id=4, mean_enu_m=[4.5, 6.0], covariance_enu=[[0.2, 0.0], [0.0, 0.2]], views=2, max_score=0.515),
+        ]
+        chosen, _ = plan_next_victim(
+            grid, states, cost, rover_xy=(2.0, 6.0), rover_yaw=0.0,
+            remaining_victims=candidates, rover_radius_m=0.40, vctp=vctp, planner_mode="igha_vctp",
+        )
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen["victim_candidate"]["id"], 1)
+        self.assertEqual(parse_confirm_sweep_angles_deg("20,-20,35", max_sweeps=2), [20.0, -20.0])
+
+    def test_astar_fallback_does_not_bypass_vctp_hard_vetting(self):
+        grid = Grid(origin=np.array([0.0, 0.0]), resolution=0.5, shape=(24, 24))
+        states = np.full(grid.shape, FREE, dtype=np.int8)
+        cost = np.ones(grid.shape, dtype=float)
+        fine_grid = Grid(origin=grid.origin, resolution=0.125, shape=(grid.shape[0] * 4, grid.shape[1] * 4))
+        fine_z = np.zeros(fine_grid.shape, dtype=float)
+        # Put a continuous steep ridge across x = 5.0 m in fine_z while coarse states remain FREE.
+        c_ridge = fine_grid.cell((5.0, 6.0))[1]
+        fine_z[:, c_ridge:c_ridge + 2] = 0.35
+        vctp = VctpChecker(FineTerrainSurface(fine_grid, fine_z, grid, states))
+
+        res = select_victim_approach_point(
+            grid, states, cost,
+            start_xy=(2.0, 6.0), victim_xy=(8.0, 6.0),
+            rover_radius_m=0.40, vctp=vctp, planner_mode="igha_vctp",
+        )
+        self.assertEqual(res["status"], "NO_ROUTE")
+        self.assertIn("VCTP", res["reason"])
 
 
 if __name__ == "__main__":

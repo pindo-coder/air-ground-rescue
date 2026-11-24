@@ -81,19 +81,22 @@ class CompetitionToolsTests(unittest.TestCase):
             self.assertIn("援来有路", html)
             self.assertIn("test_run", html)
 
-    def test_dynamic_stale_cell_clearing_and_weather_world_patch(self):
+    def test_static_occlusion_and_dropped_frames_preserve_occupancy_by_default(self):
         coarse = Grid.from_bounds([[0.0, 0.0], [6.0, 6.0]], 0.5)
         states = np.full(coarse.shape, FREE, dtype=np.int8)
         omap = OnboardObstacleMap(coarse, states, np.zeros(coarse.shape), None, rover_radius_m=0.40)
+        self.assertFalse(omap.allow_miss_only_clear)
+        self.assertEqual(omap.clearing_mode, "conservative_static_hold")
         rover_xy = np.array([2.0, 3.0])
-        dyn_pt = np.array([[3.2, 3.0]])
+        static_pt = np.array([[3.2, 3.0]])
         for _ in range(3):
-            omap.update(rover_xy, dyn_pt, np.empty((0, 2)))
+            omap.update(rover_xy, np.empty((0, 2)), static_pt)  # RGB-D-only static obstacle
         self.assertTrue(omap.fine_onboard_blocked.any())
-        # Once the dynamic obstacle leaves close LiDAR range, cell clears after stale_clear_ticks.
-        for _ in range(omap.stale_clear_ticks + 1):
+        # Empty/occluded frames must NEVER erase a latched static obstacle without ray-verified free space.
+        for _ in range(omap.stale_clear_ticks + 10):
             omap.update(rover_xy, np.empty((0, 2)), np.empty((0, 2)))
-        self.assertFalse(omap.fine_onboard_blocked.any())
+        self.assertTrue(omap.fine_onboard_blocked.any())
+        self.assertEqual(omap.cleared_cells_count, 0)
 
         with tempfile.TemporaryDirectory() as td:
             w = Path(td) / "test.wbt"
