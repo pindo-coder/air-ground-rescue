@@ -239,6 +239,10 @@ class GazeboMissionHelpersTest(unittest.TestCase):
         self.assertEqual(result["status"], "PLANNED")
         self.assertEqual(result["planner"], "igha_vctp")
         self.assertEqual(result["vctp_audit"]["fail_count"], 0)
+        self.assertTrue(result["vctp_audit"]["start_recovered"])
+        self.assertFalse(result["vctp_audit"]["entry_transition_verified"])
+        self.assertFalse(result["vctp_audit"]["full_hard_verified"])
+        self.assertEqual(result["vctp_audit"]["vetting_grade"], "RECOVERED_START_LIMITED")
 
     @unittest.skipUnless(HAS_NUMPY and HAS_SCIPY, "numpy and scipy required for evaluator")
     def test_evaluator_ignores_parking_platform_and_terrain_contacts(self):

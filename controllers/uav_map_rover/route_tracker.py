@@ -830,6 +830,8 @@ class OnboardObstacleMap:
                 meta = dict(
                     vctp_audited=True,
                     vctp_all_passed=True,
+                    entry_transition_verified=True,
+                    full_hard_verified=True,
                     retries=attempt,
                     detail=detail,
                     uses_newly_freed=self._route_uses_newly_freed(candidate),
@@ -887,14 +889,19 @@ class OnboardObstacleMap:
                     fine_usable_mask=usable,
                     fine_grid=self.fine_grid,
                     allow_reverse=False,
+                    allow_start_recovery=False,
                 )
                 ig_vctp = ig_res.get("vctp") or {}
-                if ig_res.get("status") == "PLANNED" and bool(ig_vctp.get("dense_all_passed")):
+                if (ig_res.get("status") == "PLANNED"
+                        and bool(ig_vctp.get("dense_all_passed"))
+                        and bool(ig_vctp.get("full_hard_verified"))):
                     ig_route = np.asarray(ig_res["route_xy_m"], dtype=float)
                     elapsed_ms = round((perf_counter() - t0) * 1000.0, 3)
                     meta = dict(
                         vctp_audited=True,
                         vctp_all_passed=True,
+                        entry_transition_verified=bool(ig_vctp.get("entry_transition_verified", False)),
+                        full_hard_verified=bool(ig_vctp.get("full_hard_verified", False)),
                         retries=attempts_run,
                         detail="REPLANNED_IGHA_VCTP",
                         uses_newly_freed=self._route_uses_newly_freed(ig_route),
@@ -910,6 +917,8 @@ class OnboardObstacleMap:
             meta = dict(
                 vctp_audited=True,
                 vctp_all_passed=False,
+                entry_transition_verified=False,
+                full_hard_verified=False,
                 retries=attempts_run,
                 detail="REPLAN_VCTP_REJECTED",
                 uses_newly_freed=False,
@@ -1631,7 +1640,12 @@ class RouteNavigationController:
         pre_len = ctx.get("pre_route_len_m")
         len_gain = (float(pre_len) - float(post_len)) if (ok and pre_len is not None and post_len is not None) else 0.0
         effective_gain = (not ctx.get("had_route", False)) or uses_new or (len_gain >= 1.5)
-        route_verified = bool(ok and replan_meta.get("vctp_all_passed", True) and effective_gain)
+        route_verified = bool(
+            ok
+            and replan_meta.get("vctp_all_passed", True)
+            and replan_meta.get("full_hard_verified", replan_meta.get("vctp_all_passed", True))
+            and effective_gain
+        )
 
         if route_verified:
             outcome = "ROUTE_VERIFIED"
@@ -1653,6 +1667,8 @@ class RouteNavigationController:
             newly_freed_cells=int(newly_freed),
             vctp_audited=bool(replan_meta.get("vctp_audited", False)),
             vctp_all_passed=bool(replan_meta.get("vctp_all_passed", False)),
+            entry_transition_verified=bool(replan_meta.get("entry_transition_verified", False)),
+            full_hard_verified=bool(replan_meta.get("full_hard_verified", False)),
             replan_elapsed_ms=replan_meta.get("elapsed_ms"),
             route_verified=route_verified,
             pinch_cleared=False,

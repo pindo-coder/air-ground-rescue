@@ -44,6 +44,35 @@ class CompetitionToolsTests(unittest.TestCase):
         )
         self.assertEqual(res["status"], "PLANNED")
         self.assertEqual(res["vctp"]["fail_count"], 0)
+        self.assertTrue(res["vctp"]["start_recovered"])
+        self.assertEqual(res["vctp"]["start_recovery_mode"], "gps_jitter_1cell")
+        self.assertFalse(res["vctp"]["entry_transition_verified"])
+        self.assertFalse(res["vctp"]["full_hard_verified"])
+        self.assertEqual(res["vctp"]["vetting_grade"], "RECOVERED_START_LIMITED")
+
+        # When strict entry verification is required (e.g., Tier-2 local replan), unverified recovery must reject.
+        strict_res = plan_igha_star(
+            coarse, states, vctp,
+            start_xy=[2.0, 3.0], goal_xy=[6.0, 3.0],
+            rover_radius_m=0.40, start_yaw=0.0,
+            allow_start_recovery=False,
+        )
+        self.assertEqual(strict_res["status"], "NO_ROUTE")
+        self.assertIn("START_VCTP_FAIL", strict_res["reason"])
+
+        # Normal clean start without recovery must report full hard verification.
+        clean_vctp = VctpChecker(FineTerrainSurface(fine, np.zeros(fine.shape, dtype=float), coarse, states))
+        clean_res = plan_igha_star(
+            coarse, states, clean_vctp,
+            start_xy=[2.0, 3.0], goal_xy=[6.0, 3.0],
+            rover_radius_m=0.40, start_yaw=0.0,
+        )
+        self.assertEqual(clean_res["status"], "PLANNED")
+        self.assertFalse(clean_res["vctp"]["start_recovered"])
+        self.assertEqual(clean_res["vctp"]["start_recovery_mode"], "none")
+        self.assertTrue(clean_res["vctp"]["entry_transition_verified"])
+        self.assertTrue(clean_res["vctp"]["full_hard_verified"])
+        self.assertEqual(clean_res["vctp"]["vetting_grade"], "FULL_HARD_VERIFIED")
 
     def test_real_dsm_import_produces_valid_vctp_prior(self):
         with tempfile.TemporaryDirectory() as td:

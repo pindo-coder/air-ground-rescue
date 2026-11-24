@@ -83,7 +83,8 @@ PRIMITIVES = (
 def plan_igha_star(coarse_grid, states, vctp: VctpChecker, start_xy, goal_xy,
                    rover_radius_m, start_yaw=0.0, goal_yaw=None,
                    goal_tol_m=0.45, max_expansions=15000, heuristic_weight=1.55,
-                   fine_usable_mask=None, fine_grid=None, allow_reverse=True):
+                   fine_usable_mask=None, fine_grid=None, allow_reverse=True,
+                   allow_start_recovery=True):
     """Plan a VCTP-verified heading-aware route with skid-steer motion primitives."""
     start_xy = np.asarray(start_xy, dtype=float)
     goal_xy = np.asarray(goal_xy, dtype=float)
@@ -131,13 +132,20 @@ def plan_igha_star(coarse_grid, states, vctp: VctpChecker, start_xy, goal_xy,
         transition_yaw_step_deg=round(math.degrees(yaw_step), 2),
     )
 
+    raw_start_xy = np.array([float(start_xy[0]), float(start_xy[1])], dtype=float)
     raw_start_yaw = _wrap(float(start_yaw))
     start_bin = _yaw_to_bin(raw_start_yaw)
-    start_check = vctp.check_pose(start_xy[0], start_xy[1], raw_start_yaw)
+    start_check = vctp.check_pose(raw_start_xy[0], raw_start_xy[1], raw_start_yaw)
     stats["vctp_queries"] += 1
     start_candidates = []
     if start_check.status == "PASS":
-        start_candidates.append((float(start_xy[0]), float(start_xy[1]), start_bin, raw_start_yaw, False))
+        start_candidates.append((float(raw_start_xy[0]), float(raw_start_xy[1]), start_bin, raw_start_yaw, False, "none"))
+    elif not allow_start_recovery:
+        return dict(
+            status="NO_ROUTE",
+            reason=f"START_VCTP_{start_check.status}: {start_check.reason}",
+            stats=stats,
+        )
     else:
         # Real GPS jitter (~4 cm) + fine-DEM quantization (0.125 m) can align a single
         # fine-DEM spike under the belly at start_xy. Prefer 1-fine-cell GPS-uncertainty
@@ -145,19 +153,19 @@ def plan_igha_star(coarse_grid, states, vctp: VctpChecker, start_xy, goal_xy,
         if start_check.status == "FAIL":
             for dx, dy in ((0.125, 0.0), (-0.125, 0.0), (0.0, 0.125), (0.0, -0.125),
                            (0.125, 0.125), (0.125, -0.125), (-0.125, 0.125), (-0.125, -0.125)):
-                nx, ny = float(start_xy[0] + dx), float(start_xy[1] + dy)
+                nx, ny = float(raw_start_xy[0] + dx), float(raw_start_xy[1] + dy)
                 if not _point_in_corridor(nx, ny):
                     continue
                 stats["vctp_queries"] += 1
                 if vctp.check_pose(nx, ny, raw_start_yaw).status == "PASS":
-                    start_candidates.append((nx, ny, start_bin, raw_start_yaw, True))
+                    start_candidates.append((nx, ny, start_bin, raw_start_yaw, True, "gps_jitter_1cell"))
         for dbin in range(1, N_HEADINGS // 2 + 1):
             for sign in (1, -1):
                 cand_bin = (start_bin + sign * dbin) % N_HEADINGS
                 cyaw = _bin_to_yaw(cand_bin)
                 stats["vctp_queries"] += 1
-                if vctp.check_pose(start_xy[0], start_xy[1], cyaw).status == "PASS":
-                    start_candidates.append((float(start_xy[0]), float(start_xy[1]), cand_bin, cyaw, True))
+                if vctp.check_pose(raw_start_xy[0], raw_start_xy[1], cyaw).status == "PASS":
+                    start_candidates.append((float(raw_start_xy[0]), float(raw_start_xy[1]), cand_bin, cyaw, True, "heading_fallback"))
         if not start_candidates:
             return dict(
                 status="NO_ROUTE",
@@ -180,10 +188,12 @@ def plan_igha_star(coarse_grid, states, vctp: VctpChecker, start_xy, goal_xy,
     parents = {}
     motions = {}
     start_recovered = False
+    start_recovery_mode = "none"
+    recovered_start_xy = raw_start_xy.copy()
     actual_start_yaw = raw_start_yaw
     had_corridor = False
 
-    for sx_try, sy_try, sbin_try, syaw_try, is_rec in start_candidates[:max_start_tries]:
+    for sx_try, sy_try, sbin_try, syaw_try, is_rec, rec_mode in start_candidates[:max_start_tries]:
         cand_xy = np.array([sx_try, sy_try], dtype=float)
         start_cell = h_grid.cell(cand_xy)
         if not h_grid.contains(start_cell) or not math.isfinite(h_dist[start_cell]):
@@ -216,6 +226,8 @@ def plan_igha_star(coarse_grid, states, vctp: VctpChecker, start_xy, goal_xy,
             if dist_goal <= goal_tol_m and yaw_ok:
                 goal_key = key
                 start_recovered = is_rec
+                start_recovery_mode = rec_mode
+                recovered_start_xy = np.array([sx_try, sy_try], dtype=float)
                 actual_start_yaw = syaw_try
                 break
 
@@ -363,17 +375,34 @@ def plan_igha_star(coarse_grid, states, vctp: VctpChecker, start_xy, goal_xy,
         [p[:2] for p in route_xyyaw],
         [p[2] for p in route_xyyaw],
     )
-    # Final uncached audit uses true measured start_yaw unless GPS-jitter start recovery was triggered.
+    # Final uncached audit uses true measured start_yaw when unrecovered. If start recovery
+    # was used, the transition from raw measured pose/yaw to route[0] is NOT safety-verified:
+    # record explicit limited-recovery grading and full_hard_verified=False.
     audit_start_yaw = raw_start_yaw if not start_recovered else route_xyyaw[0][2]
     dense_audit = vctp.audit_path_and_sweep(
         [p[:2] for p in route_xyyaw],
         yaws=[p[2] for p in route_xyyaw],
         start_yaw=audit_start_yaw,
     )
+    entry_transition_verified = bool((not start_recovered) and dense_audit["all_passed"])
+    full_hard_verified = bool(vctp_audit["all_passed"] and dense_audit["all_passed"] and entry_transition_verified)
+    vetting_grade = (
+        "FULL_HARD_VERIFIED" if full_hard_verified
+        else ("RECOVERED_START_LIMITED" if (vctp_audit["all_passed"] and dense_audit["all_passed"]) else "FAILED")
+    )
     vctp_audit.update(
         uncached=True,
         start_recovered=start_recovered,
+        start_recovery_mode=start_recovery_mode,
+        recovery_offset_xy_m=[
+            round(float(recovered_start_xy[0] - raw_start_xy[0]), 4),
+            round(float(recovered_start_xy[1] - raw_start_xy[1]), 4),
+        ],
+        recovery_yaw_delta_rad=round(float(_wrap(actual_start_yaw - raw_start_yaw)), 4),
         raw_start_vctp_status=start_check.status,
+        entry_transition_verified=entry_transition_verified,
+        full_hard_verified=full_hard_verified,
+        vetting_grade=vetting_grade,
         dense_checked_poses=dense_audit["checked_poses"],
         dense_path_poses=dense_audit["path_poses"],
         dense_sweep_poses=dense_audit["sweep_poses"],

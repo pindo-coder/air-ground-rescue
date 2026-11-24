@@ -245,6 +245,21 @@ class UavNavigationTests(unittest.TestCase):
         self.assertIsNone(no_route)
         self.assertTrue(rej_reason.startswith("REPLAN_VCTP_REJECTED"))
         self.assertFalse(rej_meta["vctp_all_passed"])
+        self.assertFalse(rej_meta["full_hard_verified"])
+
+        # 3) Single-pixel belly spike right under start pose: Tier-2 local replan MUST NOT use unverified
+        #    start recovery to bypass entry vetting.
+        fine_z_start = np.zeros(fine_grid.shape, dtype=float)
+        fine_z_start[fine_grid.cell((-2.29, 0.0))] = 0.28  # (+0.21, 0) ahead of (-2.5, 0.0) at yaw=0
+        vctp_start_fail = VctpChecker(FineTerrainSurface(fine_grid, fine_z_start, grid, states))
+        self.assertEqual(vctp_start_fail.check_pose(-2.5, 0.0, 0.0).status, "FAIL")
+        r_sf, reason_sf, meta_sf = omap.replan_with_audit(
+            np.array([-2.5, 0.0]), np.array([2.5, 0.0]), vctp=vctp_start_fail, start_yaw=0.0,
+        )
+        self.assertIsNone(r_sf)
+        self.assertTrue(reason_sf.startswith("REPLAN_VCTP_REJECTED"))
+        self.assertFalse(meta_sf["entry_transition_verified"])
+        self.assertFalse(meta_sf["full_hard_verified"])
 
     def test_dynamic_refinement_five_stage_accounting_directed_gate_and_wait_timeout(self):
         from survey_refinement import select_dynamic_patches
