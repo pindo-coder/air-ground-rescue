@@ -345,6 +345,50 @@ class UavNavigationTests(unittest.TestCase):
         self.assertEqual(ctrl_to.state, "STOPPING_SAFE")
         self.assertIn("WAIT_TIMEOUT", ctrl_to.pending_stop_reason)
 
+    def test_pinch_gate_rejects_cross_then_retreat_and_stale_replan_waypoint_idx(self):
+        # Synthetic directed gate at x=2.0, tangent=+x, required forward progress=0.8 m.
+        coarse = Grid.from_bounds([[0.0, 0.0], [8.0, 4.0]], 0.5)
+        states = np.full(coarse.shape, FREE, dtype=np.int8)
+        omap = OnboardObstacleMap(coarse, states, np.zeros(coarse.shape), None, rover_radius_m=0.40)
+        route = np.array([[0.5, 2.0], [1.25, 2.0], [2.0, 2.0], [2.8, 2.0], [3.6, 2.0]], dtype=float)
+        ctrl = RouteNavigationController(omap, route, np.array([3.6, 2.0]), dynamic_refinement_enabled=True)
+        ctrl.refinement_history.append(dict(request_id=1, pinch_cleared=False, outcome="ROUTE_VERIFIED"))
+        ctrl.active_pinch_gate = ctrl._build_directed_pinch_gate(
+            req_id=1, history_idx=0, pinch_xy=np.array([0.8, 2.0]), route_xy=route, pre_goal_dist_m=2.8,
+        )
+        # Override gate precisely to x=2.0, tangent=+x, required_sustained=0.8 m (Codex regression case).
+        ctrl.active_pinch_gate["gate_xy"] = np.array([2.0, 2.0])
+        ctrl.active_pinch_gate["gate_tangent"] = np.array([1.0, 0.0])
+        ctrl.active_pinch_gate["gate_arc_m"] = 1.5
+        ctrl.active_pinch_gate["required_sustained_m"] = 0.8
+
+        # 1) Cross then retreat: x=[1.85, 2.05, 1.25, 0.88] -> MUST reset crossed_gate & NOT mark PINCH_CLEARED!
+        t = 10.0
+        for x_pos in (1.85, 2.05, 1.25, 0.88):
+            t += 0.5
+            ctrl._update_pinch_gate(t, np.array([x_pos, 2.0]), dist_to_goal=abs(3.6 - x_pos), arrived=False)
+        self.assertEqual(ctrl.pinch_cleared_count, 0)
+        self.assertFalse(ctrl.refinement_history[0]["pinch_cleared"])
+        self.assertIsNotNone(ctrl.active_pinch_gate)
+        self.assertFalse(ctrl.active_pinch_gate["crossed_gate"])
+        self.assertEqual(ctrl.active_pinch_gate["sustained_m"], 0.0)
+
+        # 2) Later replan advancing waypoint_idx while rover is still upstream (x=1.2) must NOT trigger crossing.
+        ctrl.route_version += 1
+        ctrl.waypoint_idx = 99
+        ctrl._update_pinch_gate(t + 0.5, np.array([1.2, 2.0]), dist_to_goal=2.4, arrived=False)
+        self.assertEqual(ctrl.pinch_cleared_count, 0)
+        self.assertFalse(ctrl.active_pinch_gate["crossed_gate"])
+
+        # 3) Genuine directed forward crossing and >= 0.8 m downstream progress MUST mark PINCH_CLEARED.
+        for x_pos in (1.85, 2.05, 2.55, 2.90):
+            t += 0.5
+            ctrl._update_pinch_gate(t, np.array([x_pos, 2.0]), dist_to_goal=abs(3.6 - x_pos), arrived=False)
+        self.assertEqual(ctrl.pinch_cleared_count, 1)
+        self.assertTrue(ctrl.refinement_history[0]["pinch_cleared"])
+        self.assertEqual(ctrl.refinement_history[0]["outcome"], "PINCH_CLEARED")
+        self.assertIsNone(ctrl.active_pinch_gate)
+
 
 if __name__ == "__main__":
     unittest.main()

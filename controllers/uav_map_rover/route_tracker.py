@@ -1217,6 +1217,7 @@ class RouteNavigationController:
         self.victim_ignore_radius_m = float(victim_ignore_radius_m)
 
         self.waypoint_idx = 0
+        self.route_version = 0
         self.prev_cmd = (0.0, 0.0)
         self._current_yaw = None
         self.report = NavigationReport(status="RUNNING")
@@ -1258,8 +1259,31 @@ class RouteNavigationController:
                     return True
         return False
 
+    @staticmethod
+    def _project_onto_polyline(pose_xy, pts, cum_s):
+        """Return `(arc_s_m, cross_track_m)` for nearest projection of `pose_xy` onto polyline."""
+        p = np.asarray(pose_xy[:2], dtype=float)
+        best_dist2 = math.inf
+        best_s = 0.0
+        for i in range(len(pts) - 1):
+            a = pts[i]
+            b = pts[i + 1]
+            ab = b - a
+            ab2 = float(np.dot(ab, ab))
+            if ab2 <= 1e-12:
+                t = 0.0
+                proj = a
+            else:
+                t = float(np.clip(np.dot(p - a, ab) / ab2, 0.0, 1.0))
+                proj = a + t * ab
+            d2 = float(np.dot(p - proj, p - proj))
+            if d2 < best_dist2:
+                best_dist2 = d2
+                best_s = float(cum_s[i]) + t * math.sqrt(ab2)
+        return best_s, math.sqrt(best_dist2)
+
     def _build_directed_pinch_gate(self, req_id, history_idx, pinch_xy, route_xy, pre_goal_dist_m):
-        """Construct a directed downstream gate along the newly verified detour route."""
+        """Construct a directed downstream gate bound to the current verified route generation."""
         pts = np.asarray(route_xy, dtype=float)
         if len(pts) < 2:
             return None
@@ -1296,46 +1320,128 @@ class RouteNavigationController:
         tangent = (t_vec / t_norm) if t_norm > 1e-6 else np.array([1.0, 0.0])
         rem_after_gate = max(0.0, total_len - float(cum_s[gate_idx]))
         req_sustained = min(1.0, max(0.35, 0.50 * rem_after_gate))
+        pinch_arr = np.asarray(pinch_xy[:2], dtype=float).copy()
+        init_signed = float(np.dot(pinch_arr - pts[gate_idx], tangent))
+        init_arc, _ = self._project_onto_polyline(pinch_arr, pts, cum_s)
         return dict(
             request_id=req_id,
             history_idx=history_idx,
-            pinch_xy=np.asarray(pinch_xy, dtype=float).copy(),
+            route_version=int(self.route_version),
+            route_pts=pts.copy(),
+            route_cum_s=cum_s.copy(),
+            pinch_xy=pinch_arr,
             gate_idx=int(gate_idx),
             gate_xy=pts[gate_idx].copy(),
             gate_tangent=tangent,
             gate_arc_m=round(float(cum_s[gate_idx]), 3),
             required_sustained_m=round(float(req_sustained), 3),
             pre_goal_dist_m=float(pre_goal_dist_m),
+            prev_signed_along=init_signed,
+            prev_arc_m=init_arc,
             crossed_gate=False,
             crossed_s=None,
             crossed_xy=None,
+            crossed_along_m=0.0,
+            crossed_arc_m=None,
             sustained_m=0.0,
         )
 
     def _update_pinch_gate(self, now, pose_xy, dist_to_goal, arrived=False):
-        """Advance directed downstream gate tracking; mark PINCH_CLEARED only on actual traversal."""
+        """Advance directed downstream gate tracking; mark PINCH_CLEARED only on sustained forward traversal.
+
+        Enforces:
+        - True directed upstream->downstream gate crossing (never trusts waypoint_idx from later replans).
+        - Retreat back to the upstream side immediately clears `crossed_gate` and resets progress.
+        - Post-gate sustained progress is measured strictly by forward arclength along the SAME
+          verified route (or bounded positive gate-tangent projection), never unsigned Euclidean displacement.
+        """
         gate = self.active_pinch_gate
         if gate is None:
             return
-        pose_xy = np.asarray(pose_xy, dtype=float)
-        if not gate["crossed_gate"]:
-            signed_along = float(np.dot(pose_xy - gate["gate_xy"], gate["gate_tangent"]))
-            dist_to_gate = float(np.linalg.norm(pose_xy - gate["gate_xy"]))
-            dist_from_pinch = float(np.linalg.norm(pose_xy - gate["pinch_xy"]))
-            crossed = (
-                (signed_along >= 0.0 and dist_to_gate <= 1.25 and dist_from_pinch >= 0.80)
-                or (self.waypoint_idx > gate["gate_idx"] and dist_from_pinch >= 1.10)
-                or arrived
+        pose_xy = np.asarray(pose_xy[:2], dtype=float)
+        gate_xy = np.asarray(gate["gate_xy"][:2], dtype=float)
+        tangent = np.asarray(gate["gate_tangent"][:2], dtype=float)
+        t_norm = float(np.linalg.norm(tangent))
+        tangent = tangent / t_norm if t_norm > 1e-6 else np.array([1.0, 0.0])
+
+        delta = pose_xy - gate_xy
+        signed_along = float(np.dot(delta, tangent))
+        lateral_vec = delta - signed_along * tangent
+        lateral_dist = float(np.linalg.norm(lateral_vec))
+        dist_from_pinch = float(np.linalg.norm(pose_xy - np.asarray(gate["pinch_xy"][:2], dtype=float)))
+
+        same_route_gen = (
+            gate.get("route_version") is not None
+            and int(gate["route_version"]) == int(self.route_version)
+            and gate.get("route_pts") is not None
+            and gate.get("route_cum_s") is not None
+            and len(gate["route_pts"]) >= 2
+        )
+        arc_s = None
+        cross_track = math.inf
+        gate_arc = float(gate.get("gate_arc_m", 0.0))
+        if same_route_gen:
+            arc_s, cross_track = self._project_onto_polyline(pose_xy, gate["route_pts"], gate["route_cum_s"])
+
+        prev_signed = gate.get("prev_signed_along")
+        if prev_signed is None:
+            prev_signed = float(np.dot(np.asarray(gate["pinch_xy"][:2], dtype=float) - gate_xy, tangent))
+        prev_arc = gate.get("prev_arc_m", 0.0)
+
+        # If already crossed, check immediately whether rover retreated back to the upstream side.
+        if gate["crossed_gate"] and not arrived:
+            retreated = (
+                (same_route_gen and cross_track <= 1.50 and arc_s < gate_arc - 0.02)
+                or (signed_along < 0.0 and (not same_route_gen or cross_track > 1.50 or arc_s < gate_arc))
             )
-            if crossed:
+            if retreated:
+                gate["crossed_gate"] = False
+                gate["crossed_s"] = None
+                gate["crossed_xy"] = None
+                gate["crossed_along_m"] = 0.0
+                gate["crossed_arc_m"] = None
+                gate["sustained_m"] = 0.0
+                gate["prev_signed_along"] = signed_along
+                if arc_s is not None:
+                    gate["prev_arc_m"] = arc_s
+                return
+
+        if not gate["crossed_gate"]:
+            crossed_by_plane = (
+                prev_signed < 0.0
+                and signed_along >= 0.0
+                and lateral_dist <= 1.25
+                and dist_from_pinch >= 0.50
+            )
+            crossed_by_route = (
+                same_route_gen
+                and cross_track <= 1.25
+                and prev_arc < gate_arc
+                and arc_s >= gate_arc
+                and dist_from_pinch >= 0.50
+            )
+            if crossed_by_plane or crossed_by_route or arrived:
                 gate["crossed_gate"] = True
                 gate["crossed_s"] = float(now)
                 gate["crossed_xy"] = pose_xy.copy()
+                gate["crossed_along_m"] = max(0.0, signed_along)
+                gate["crossed_arc_m"] = max(gate_arc, arc_s) if arc_s is not None else None
+                gate["sustained_m"] = 0.0
 
         if gate["crossed_gate"]:
-            post_disp = float(np.linalg.norm(pose_xy - gate["crossed_xy"]))
-            gate["sustained_m"] = max(gate["sustained_m"], post_disp)
-            if gate["sustained_m"] >= gate["required_sustained_m"] or arrived:
+            if arrived:
+                forward_progress = max(float(gate.get("sustained_m", 0.0)), float(gate["required_sustained_m"]))
+            elif same_route_gen and cross_track <= 1.50:
+                ref_arc = gate.get("crossed_arc_m")
+                base_arc = gate_arc if ref_arc is None else max(gate_arc, float(ref_arc))
+                forward_progress = max(0.0, arc_s - base_arc)
+            elif signed_along >= 0.0 and lateral_dist <= 1.80:
+                forward_progress = max(0.0, signed_along - float(gate.get("crossed_along_m", 0.0)))
+            else:
+                forward_progress = 0.0
+            gate["sustained_m"] = forward_progress
+
+            if forward_progress >= float(gate["required_sustained_m"]) or arrived:
                 rec = self.refinement_history[gate["history_idx"]]
                 rec["pinch_cleared"] = True
                 rec["pinch_cleared_at_s"] = round(float(now), 3)
@@ -1353,6 +1459,11 @@ class RouteNavigationController:
                     rover_xy=pose_xy.tolist(),
                 )
                 self.active_pinch_gate = None
+                return
+
+        gate["prev_signed_along"] = signed_along
+        if arc_s is not None:
+            gate["prev_arc_m"] = arc_s
 
     def _try_request_uav_refinement(self, now, pose_xy, trigger_reason, conservative_len=None,
                                     dilate_onboard=False, allow_followup_same_pinch=False):
@@ -1620,6 +1731,7 @@ class RouteNavigationController:
         )
         if new_route is not None:
             self.route_xy = np.asarray(new_route, dtype=float)
+            self.route_version += 1
             self.route_history.append(self.route_xy.tolist())
             self.waypoint_idx = 0
             self.blocked_s = 0.0
