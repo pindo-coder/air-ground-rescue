@@ -23,8 +23,11 @@ from perception import covariance_intersection
 VICTIM_NO_RUNOVER_RADIUS_M = 0.65
 ROVER_HALF_DIAGONAL_M = 0.254  # hypot(0.150, 0.205) wheel corner envelope
 TURN_SWEEP_CLEARANCE_RADIUS_M = 0.36
-DEFAULT_IDEAL_STANDOFF_M = 1.32
+DEFAULT_IDEAL_STANDOFF_M = 1.20
 DEFAULT_SWEEP_ANGLES_DEG = (22.0, -22.0)
+DELIVERY_TOLERANCE_M = 1.80
+DEFAULT_DELIVERY_MARGIN_M = 0.30
+DELIVERY_HARD_LIMIT_MARGIN_M = 0.12
 
 
 def configured_ideal_standoff_m(default: float = DEFAULT_IDEAL_STANDOFF_M) -> float:
@@ -117,43 +120,84 @@ def select_victim_approach_point(grid, states, planning_cost, start_xy, victim_x
     )
     usable = center_mask(grid, planning_states, rover_radius_m)
 
-    # Search confirmed usable cells in a ring around the detected victim.
+    # Search confirmed usable cells in a ring around the detected victim, with exact-clearance
+    # sub-cell radial projection toward ideal_standoff_m to remove 0.5 m grid quantization drift.
     r0, c0 = grid.cell(victim_xy)
     pad = max(2, math.ceil((max_standoff_m + 0.5) / grid.resolution))
     d_start_to_victim = float(np.linalg.norm(victim_xy - start_xy))
+    non_free_rc = np.argwhere(planning_states != FREE)
+
+    def _point_has_exact_clearance(pxy, cell_rc):
+        # Verify point remains inside a confirmed usable coarse cell and keeps full rover_radius_m
+        # distance to every non-FREE cell box in its local neighborhood.
+        pc = grid.cell(pxy)
+        if not grid.contains(pc) or not usable[pc]:
+            return False
+        half = 0.5 * grid.resolution
+        for dr_n in range(-2, 3):
+            for dc_n in range(-2, 3):
+                nb = (cell_rc[0] + dr_n, cell_rc[1] + dc_n)
+                if not grid.contains(nb) or planning_states[nb] != FREE:
+                    nb_center = grid.center(nb)
+                    dx = max(0.0, abs(float(pxy[0] - nb_center[0])) - half)
+                    dy = max(0.0, abs(float(pxy[1] - nb_center[1])) - half)
+                    if math.hypot(dx, dy) < rover_radius_m - 1e-6:
+                        return False
+        return True
+
     candidates = []
     for dr in range(-pad, pad + 1):
         for dc in range(-pad, pad + 1):
             cell = (r0 + dr, c0 + dc)
             if not grid.contains(cell) or not usable[cell]:
                 continue
-            xy = grid.center(cell)
-            standoff = float(np.linalg.norm(xy - victim_xy))
-            if not (min_standoff_m <= standoff <= max_standoff_m):
-                continue
-            approach_yaw = math.atan2(victim_xy[1] - xy[1], victim_xy[0] - xy[0])
-            vctp_ok = True
-            vctp_cost = 1.0
-            if vctp is not None:
-                vr = vctp.check_pose(xy[0], xy[1], approach_yaw)
-                vctp_ok = vr.status == "PASS"
-                vctp_cost = vr.cost if vctp_ok else 99.0
+            center_xy = grid.center(cell)
+            pts_to_score = [center_xy]
+            vec = center_xy - victim_xy
+            dist_c = float(np.linalg.norm(vec))
+            if dist_c > 1e-6 and abs(dist_c - ideal_standoff_m) > 0.05:
+                target_pt = victim_xy + (vec / dist_c) * ideal_standoff_m
+                shift = target_pt - center_xy
+                max_shift = 0.38 * grid.resolution
+                snorm = float(np.linalg.norm(shift))
+                if snorm > max_shift:
+                    shift = shift * (max_shift / snorm)
+                refined_xy = center_xy + shift
+                if _point_has_exact_clearance(refined_xy, cell):
+                    pts_to_score.append(refined_xy)
+
             t_cost = (float(planning_cost[cell])
                       if planning_cost is not None and np.isfinite(planning_cost[cell]) else 1.0)
-            # Prefer near-side approach points outside the victim's body footprint (>= 1.08 m)
-            # so the rover never drives past or grazes a supine victim to reach their far side.
-            d_start_to_cand = float(np.linalg.norm(xy - start_xy))
-            far_side_pen = 0.75 * max(0.0, d_start_to_cand - d_start_to_victim + 0.25)
-            close_pen = 10.0 * max(0.0, 1.08 - standoff)
-            score = (
-                (0.0 if vctp_ok else 50.0)
-                + 1.4 * abs(standoff - ideal_standoff_m)
-                + close_pen
-                + far_side_pen
-                + 0.35 * t_cost
-                + 0.25 * min(vctp_cost, 10.0)
-            )
-            candidates.append((score, standoff, approach_yaw, xy, vctp_ok))
+            for xy in pts_to_score:
+                standoff = float(np.linalg.norm(xy - victim_xy))
+                if not (min_standoff_m <= standoff <= max_standoff_m):
+                    continue
+                if any(float(np.linalg.norm(xy - np.asarray(v[:2], dtype=float))) < min_standoff_m
+                       for v in all_victims):
+                    continue
+                approach_yaw = math.atan2(victim_xy[1] - xy[1], victim_xy[0] - xy[0])
+                vctp_ok = True
+                vctp_cost = 1.0
+                if vctp is not None:
+                    vr = vctp.check_pose(xy[0], xy[1], approach_yaw)
+                    vctp_ok = vr.status == "PASS"
+                    vctp_cost = vr.cost if vctp_ok else 99.0
+                # Prefer near-side approach points outside the victim's body footprint (>= 1.05 m)
+                # while keeping generous delivery margin below 1.80 m (penalize > 1.28 m).
+                d_start_to_cand = float(np.linalg.norm(xy - start_xy))
+                far_side_pen = 0.75 * max(0.0, d_start_to_cand - d_start_to_victim + 0.25)
+                close_pen = 10.0 * max(0.0, 1.05 - standoff)
+                margin_pen = 3.5 * max(0.0, standoff - 1.28)
+                score = (
+                    (0.0 if vctp_ok else 50.0)
+                    + 1.6 * abs(standoff - ideal_standoff_m)
+                    + close_pen
+                    + margin_pen
+                    + far_side_pen
+                    + 0.35 * t_cost
+                    + 0.25 * min(vctp_cost, 10.0)
+                )
+                candidates.append((score, standoff, approach_yaw, xy, vctp_ok))
 
     candidates.sort(key=lambda item: item[0])
     if not candidates:
@@ -438,19 +482,147 @@ def confirm_victim_onboard(detector, bgr, depth, pose_xy, yaw, roll, pitch,
     )
 
 
+def evaluate_delivery_distance_margin(pose_est_xy, aerial_mean_enu, best_confirm,
+                                      aerial_cov_enu=None,
+                                      delivery_tol_m=DELIVERY_TOLERANCE_M,
+                                      min_margin_m=DEFAULT_DELIVERY_MARGIN_M,
+                                      hard_limit_margin_m=DELIVERY_HARD_LIMIT_MARGIN_M,
+                                      rover_pose_sigma_m=0.06):
+    """Evaluate pre-delivery distance margin using ONLY onboard/aerial sensor estimates.
+
+    Computes conservative distance `max(||pose - aerial_mean||, ||pose - fused_xy||)` and
+    compares it against an uncertainty-aware safe ceiling below `delivery_tol_m` (1.80 m).
+    Zero access to simulator ground truth.
+    """
+    pose = np.asarray(pose_est_xy[:2], dtype=float)
+    aerial = np.asarray(aerial_mean_enu[:2], dtype=float)
+    fused = (np.asarray(best_confirm["fused_xy_m"][:2], dtype=float)
+             if best_confirm and best_confirm.get("fused_xy_m") is not None else aerial)
+
+    d_aerial = float(np.linalg.norm(pose - aerial))
+    d_fused = float(np.linalg.norm(pose - fused))
+    d_conservative = max(d_aerial, d_fused)
+
+    cov_src = None
+    if best_confirm and best_confirm.get("fused_cov_enu") is not None:
+        cov_src = np.asarray(best_confirm["fused_cov_enu"], dtype=float)
+    elif aerial_cov_enu is not None:
+        cov_src = np.asarray(aerial_cov_enu, dtype=float)
+    if cov_src is not None and cov_src.shape == (2, 2):
+        max_var = max(0.0, float(np.linalg.eigvalsh(cov_src).max()))
+        sigma_target = math.sqrt(max_var)
+    else:
+        sigma_target = 0.25
+    sigma_total = math.hypot(sigma_target, float(rover_pose_sigma_m))
+
+    required_margin = min(0.42, max(float(min_margin_m), sigma_total))
+    safe_ceiling = float(delivery_tol_m) - required_margin
+    hard_limit = float(delivery_tol_m) - float(hard_limit_margin_m)
+    return dict(
+        within_margin=bool(d_conservative <= safe_ceiling),
+        within_hard_limit=bool(d_conservative <= hard_limit),
+        d_aerial_m=round(d_aerial, 4),
+        d_fused_m=round(d_fused, 4),
+        d_conservative_m=round(d_conservative, 4),
+        sigma_total_m=round(sigma_total, 4),
+        safe_standoff_ceiling_m=round(safe_ceiling, 4),
+        hard_limit_m=round(hard_limit, 4),
+        shortfall_m=round(max(0.0, d_conservative - safe_ceiling), 4),
+    )
+
+
+def plan_closer_delivery_reapproach(onboard_map, pose_xy, yaw, aerial_xy, fused_xy,
+                                    vctp=None, exclude_victims_xy=None,
+                                    min_standoff_m=0.92, max_standoff_m=1.34,
+                                    ideal_standoff_m=1.14, min_improvement_m=0.12):
+    """Plan a 100% VCTP-vetted, obstacle-checked closer approach pose before dropping cargo.
+
+    Uses ONLY `onboard_map.usable_mask` (0.125 m fine grid with onboard LiDAR/RGB-D obstacles
+    and victim no-runover zones) and `onboard_map.replan_with_audit(..., vctp=vctp, start_yaw=yaw)`.
+    Never emits an unverified micro-move: returns None if no certified safer route exists.
+    """
+    pose = np.asarray(pose_xy[:2], dtype=float)
+    aerial = np.asarray(aerial_xy[:2], dtype=float)
+    fused = np.asarray(fused_xy[:2], dtype=float)
+    target_ref = 0.5 * (aerial + fused)
+    cur_d_cons = max(float(np.linalg.norm(pose - aerial)), float(np.linalg.norm(pose - fused)))
+
+    usable = onboard_map.usable_mask
+    fgrid = onboard_map.fine_grid
+    r0, c0 = fgrid.cell(target_ref)
+    pad = max(2, math.ceil((max_standoff_m + 0.45) / fgrid.resolution))
+    other_victims = [np.asarray(v[:2], dtype=float) for v in (exclude_victims_xy or [])]
+
+    candidates = []
+    # Sample every 2 fine cells (0.25 m) around the confirmed victim to balance precision & speed.
+    for dr in range(-pad, pad + 1, 2):
+        for dc in range(-pad, pad + 1, 2):
+            fc = (r0 + dr, c0 + dc)
+            if not fgrid.contains(fc) or not usable[fc]:
+                continue
+            cxy = fgrid.center(fc)
+            d_a = float(np.linalg.norm(cxy - aerial))
+            d_f = float(np.linalg.norm(cxy - fused))
+            if d_a < min_standoff_m or d_f < min_standoff_m:
+                continue
+            d_cons = max(d_a, d_f)
+            if d_cons > max_standoff_m or d_cons > cur_d_cons - min_improvement_m:
+                continue
+            if any(float(np.linalg.norm(cxy - ov)) < VICTIM_NO_RUNOVER_RADIUS_M + 0.25
+                   for ov in other_victims
+                   if float(np.linalg.norm(ov - aerial)) > 0.35 and float(np.linalg.norm(ov - fused)) > 0.35):
+                continue
+            face_yaw = math.atan2(target_ref[1] - cxy[1], target_ref[0] - cxy[0])
+            vctp_cost = 1.0
+            if vctp is not None:
+                vr = vctp.check_pose(cxy[0], cxy[1], face_yaw)
+                if vr.status != "PASS":
+                    continue
+                vctp_cost = vr.cost
+            travel_d = float(np.linalg.norm(cxy - pose))
+            if travel_d < 0.12 or travel_d > 2.4:
+                continue
+            score = (
+                1.8 * abs(d_cons - ideal_standoff_m)
+                + 0.7 * travel_d
+                + 0.25 * min(vctp_cost, 10.0)
+            )
+            candidates.append((score, d_cons, face_yaw, cxy))
+
+    candidates.sort(key=lambda item: item[0])
+    for _, d_cons, face_yaw, cxy in candidates[:6]:
+        route, status, meta = onboard_map.replan_with_audit(
+            pose, cxy, vctp=vctp, start_yaw=yaw, max_vctp_retries=3,
+        )
+        if route is not None and meta.get("vctp_all_passed", False):
+            return dict(
+                approach_xy_m=[round(float(cxy[0]), 4), round(float(cxy[1]), 4)],
+                approach_yaw_rad=round(face_yaw, 4),
+                expected_conservative_standoff_m=round(d_cons, 3),
+                route_xy_m=route.tolist(),
+                replan_status=status,
+                vctp_audit=meta.get("audit"),
+            )
+    return None
+
+
 def resolve_confirmation_outcome(victim, best_confirm, cargo_before, now_s,
                                  rover_est_xy, approach_xy, confirm_img_rel,
-                                 attempt_logs=None):
+                                 attempt_logs=None, delivery_margin=None):
     """Bind report, delivery, and cargo decrement strictly to verified onboard confirmation.
 
     If `best_confirm` is missing or unconfirmed, preserves `cargo_before` unchanged and
     emits an `unverified_report` without any `delivery` event.
+    If onboard confirmation succeeded but `delivery_margin` violates the hard pre-delivery
+    distance ceiling (e.g., no VCTP-safe closer pose exists), preserves `cargo_before` and
+    emits a confirmed `report` without wasting an out-of-range `delivery`.
     """
     vid = int(victim["id"])
     cargo_before = max(0, int(cargo_before))
     attempt_logs = list(attempt_logs or [])
 
-    if best_confirm and best_confirm.get("confirmed") and cargo_before > 0:
+    margin_blocked = bool(delivery_margin is not None and not delivery_margin.get("within_hard_limit", True))
+    if best_confirm and best_confirm.get("confirmed") and cargo_before > 0 and not margin_blocked:
         confirm_token = f"confirm_v{vid}_{round(float(now_s), 2)}"
         new_cargo = cargo_before - 1
         report_xy = best_confirm["fused_xy_m"]
@@ -469,6 +641,7 @@ def resolve_confirmation_outcome(victim, best_confirm, cargo_before, now_s,
             association_dist_m=best_confirm.get("association_dist_m"),
             checked_yaw_rad=best_confirm.get("checked_yaw_rad"),
             standoff_m=best_confirm.get("standoff_m"),
+            delivery_margin=delivery_margin,
             frame_age_s=best_confirm.get("frame_age_s", 0.0),
             attempts=attempt_logs,
             evidence=confirm_img_rel,
@@ -483,6 +656,7 @@ def resolve_confirmation_outcome(victim, best_confirm, cargo_before, now_s,
             estimated_xy=[round(float(rover_est_xy[0]), 4), round(float(rover_est_xy[1]), 4)],
             approach_xy_m=[round(float(approach_xy[0]), 4), round(float(approach_xy[1]), 4)],
             cargo_remaining=new_cargo,
+            delivery_margin=delivery_margin,
             sources=sources,
         )
         return dict(
@@ -495,6 +669,44 @@ def resolve_confirmation_outcome(victim, best_confirm, cargo_before, now_s,
             sources=sources,
             skip_reason=None,
             events=[report_event, delivery_event],
+        )
+
+    if best_confirm and best_confirm.get("confirmed") and margin_blocked:
+        confirm_token = f"confirm_v{vid}_{round(float(now_s), 2)}"
+        report_xy = best_confirm["fused_xy_m"]
+        report_cov = best_confirm["fused_cov_enu"]
+        sources = ["rover", "uav"]
+        skip_reason = "DELIVERY_MARGIN_EXCEEDED_NO_SAFE_REAPPROACH"
+        report_event = dict(
+            type="report",
+            track_id=vid,
+            confirm_token=confirm_token,
+            onboard_confirmed=True,
+            timestamp_s=round(float(now_s), 3),
+            xy=report_xy,
+            covariance=report_cov,
+            score=best_confirm["rover_score"],
+            sources=sources,
+            association_dist_m=best_confirm.get("association_dist_m"),
+            checked_yaw_rad=best_confirm.get("checked_yaw_rad"),
+            standoff_m=best_confirm.get("standoff_m"),
+            delivery_margin=delivery_margin,
+            skip_reason=skip_reason,
+            frame_age_s=best_confirm.get("frame_age_s", 0.0),
+            attempts=attempt_logs,
+            evidence=confirm_img_rel,
+            aerial_evidence=victim.get("evidence", [])[:2],
+        )
+        return dict(
+            delivered=False,
+            leg_status="CONFIRMED_OUT_OF_DELIVERY_RANGE",
+            confirm_token=confirm_token,
+            cargo_remaining=cargo_before,
+            report_xy=report_xy,
+            report_cov=report_cov,
+            sources=sources,
+            skip_reason=skip_reason,
+            events=[report_event],
         )
 
     reasons = [a.get("reject_reason") or a.get("skip_reason") for a in attempt_logs if a]

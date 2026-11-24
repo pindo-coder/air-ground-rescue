@@ -16,7 +16,9 @@ from rescue_mission import (
     VICTIM_NO_RUNOVER_RADIUS_M,
     can_turn_in_place_safely,
     confirm_victim_onboard,
+    evaluate_delivery_distance_margin,
     parse_confirm_sweep_angles_deg,
+    plan_closer_delivery_reapproach,
     plan_next_victim,
     resolve_confirmation_outcome,
     select_victim_approach_point,
@@ -349,6 +351,71 @@ class TestUavRescue(unittest.TestCase):
         )
         self.assertEqual(res["status"], "NO_ROUTE")
         self.assertIn("VCTP", res["reason"])
+
+    def test_pre_delivery_distance_margin_and_vctp_vetted_reapproach(self):
+        # 1) Sensor-only margin check catches cliff-edge post-turn drift (> 1.50 m) without ground truth.
+        victim = dict(
+            id=1, mean_enu_m=[33.2096, -16.094], covariance_enu=[[0.0728, -0.006], [-0.006, 0.0931]],
+            views=10, max_score=0.72, radius_95_m=0.75, evidence=["frames/017.jpg"],
+        )
+        confirm = dict(
+            confirmed=True, fused_xy_m=[33.2726, -15.7719],
+            fused_cov_enu=[[0.06, 0.0], [0.0, 0.07]], rover_score=0.42,
+            association_dist_m=0.33, checked_yaw_rad=-0.95, standoff_m=1.635,
+        )
+        margin_far = evaluate_delivery_distance_margin(
+            [32.326, -14.7182], victim["mean_enu_m"], confirm, aerial_cov_enu=victim["covariance_enu"],
+        )
+        self.assertFalse(margin_far["within_margin"])
+        self.assertGreater(margin_far["d_conservative_m"], 1.60)
+        margin_ok = evaluate_delivery_distance_margin(
+            [32.45, -15.15], victim["mean_enu_m"], confirm, aerial_cov_enu=victim["covariance_enu"],
+        )
+        self.assertTrue(margin_ok["within_margin"])
+
+        # 2) Hard-limit violation without safe re-approach preserves cargo & emits confirmed report only.
+        margin_extreme = evaluate_delivery_distance_margin(
+            [32.10, -14.55], victim["mean_enu_m"], confirm, aerial_cov_enu=victim["covariance_enu"],
+        )
+        self.assertFalse(margin_extreme["within_hard_limit"])
+        vetoed = resolve_confirmation_outcome(
+            victim, confirm, cargo_before=2, now_s=410.0,
+            rover_est_xy=[32.10, -14.55], approach_xy=[32.75, -14.75],
+            confirm_img_rel="rover/victim_01_confirm.jpg",
+            delivery_margin=margin_extreme,
+        )
+        self.assertFalse(vetoed["delivered"])
+        self.assertEqual(vetoed["cargo_remaining"], 2)
+        self.assertEqual(vetoed["leg_status"], "CONFIRMED_OUT_OF_DELIVERY_RANGE")
+        self.assertEqual([e["type"] for e in vetoed["events"]], ["report"])
+
+        # 3) VCTP-vetted re-approach finds a closer safe route on flat terrain, and refuses on steep ridge.
+        grid = Grid(origin=np.array([0.0, 0.0]), resolution=0.5, shape=(24, 24))
+        states = np.full(grid.shape, FREE, dtype=np.int8)
+        cost = np.ones(grid.shape, dtype=float)
+        fine_grid = Grid(origin=grid.origin, resolution=0.125, shape=(grid.shape[0] * 4, grid.shape[1] * 4))
+        fine_z = np.zeros(fine_grid.shape, dtype=float)
+        vctp_flat = VctpChecker(FineTerrainSurface(fine_grid, fine_z, grid, states))
+        omap = OnboardObstacleMap(grid, states, np.zeros(grid.shape), cost, rover_radius_m=0.40)
+
+        reapp_ok = plan_closer_delivery_reapproach(
+            omap, pose_xy=[4.35, 6.0], yaw=0.0,
+            aerial_xy=[6.0, 6.0], fused_xy=[5.95, 6.05], vctp=vctp_flat,
+        )
+        self.assertIsNotNone(reapp_ok)
+        self.assertLessEqual(reapp_ok["expected_conservative_standoff_m"], 1.34)
+        self.assertTrue(reapp_ok["vctp_audit"]["all_passed"])
+
+        # Steep ledge between rover (4.35, 6.0) and closer ring must reject (zero unverified micro-moves).
+        fine_z_ridge = np.zeros(fine_grid.shape, dtype=float)
+        c_wall = fine_grid.cell((4.65, 6.0))[1]
+        fine_z_ridge[:, c_wall:c_wall + 2] = 0.32
+        vctp_ridge = VctpChecker(FineTerrainSurface(fine_grid, fine_z_ridge, grid, states))
+        reapp_blocked = plan_closer_delivery_reapproach(
+            omap, pose_xy=[4.35, 6.0], yaw=0.0,
+            aerial_xy=[6.0, 6.0], fused_xy=[5.95, 6.05], vctp=vctp_ridge,
+        )
+        self.assertIsNone(reapp_blocked)
 
 
 if __name__ == "__main__":
