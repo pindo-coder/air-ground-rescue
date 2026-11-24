@@ -164,6 +164,7 @@ def _evaluate_navigation(simulation, rover, folder, terrain, deployed_at, spawne
     drone_trans = drone.getField("translation") if drone is not None else None
     drone_rot = drone.getField("rotation") if drone is not None else None
     dyn_drone_state = {"request_id": 0, "schedule": None, "mtime": None}
+    uav_refinement_wait_s = 0.0
 
     with (eval_dir / "trajectory.csv").open("w", newline="", encoding="utf-8") as csv_file:
         writer = csv.writer(csv_file)
@@ -177,6 +178,7 @@ def _evaluate_navigation(simulation, rover, folder, terrain, deployed_at, spawne
             now = simulation.getTime()
             if _step_dynamic_drone(folder, drone_trans, drone_rot, now, dyn_drone_state):
                 deadline_s += dt
+                uav_refinement_wait_s += dt
             pos = rover.getPosition()
             xy = np.asarray(pos[:2], dtype=float)
             for dh in dyn_handles:
@@ -326,6 +328,12 @@ def _evaluate_navigation(simulation, rover, folder, terrain, deployed_at, spawne
         travel_duration_s=(round(float(arrival_time_s - rover_status.get("drive_start_s", drive_start_s)), 3)
                            if arrival_time_s is not None else None),
         end_time_s=round(float(end_time_s), 3),
+        total_sim_duration_s=round(float(end_time_s - rover_status.get("drive_start_s", drive_start_s)), 3),
+        uav_refinement_wait_s=round(float(rover_status.get("uav_refinement_wait_s", uav_refinement_wait_s)), 3),
+        rover_active_drive_s=round(float(rover_status.get(
+            "rover_active_drive_s",
+            max(0.0, (end_time_s - rover_status.get("drive_start_s", drive_start_s)) - uav_refinement_wait_s),
+        )), 3),
         final_position_xy_m=[round(float(final_pos[0]), 4), round(float(final_pos[1]), 4)],
         final_goal_error_m=round(final_goal_err, 4),
         min_goal_error_m=round(float(min_goal_err), 4),
@@ -453,6 +461,7 @@ def _evaluate_rescue(simulation, rover, folder, terrain, deployed_at, spawned_ob
     drone_trans = drone.getField("translation") if drone is not None else None
     drone_rot = drone.getField("rotation") if drone is not None else None
     dyn_drone_state = {"request_id": 0, "schedule": None, "mtime": None}
+    uav_refinement_wait_s = 0.0
 
     with (eval_dir / "trajectory.csv").open("w", newline="", encoding="utf-8") as csv_file:
         writer = csv.writer(csv_file)
@@ -466,6 +475,7 @@ def _evaluate_rescue(simulation, rover, folder, terrain, deployed_at, spawned_ob
             now = simulation.getTime()
             if _step_dynamic_drone(folder, drone_trans, drone_rot, now, dyn_drone_state):
                 deadline_s += dt
+                uav_refinement_wait_s += dt
             pos = rover.getPosition()
             vel = rover.getVelocity()
             orient = rover.getOrientation()
@@ -772,6 +782,12 @@ def _evaluate_rescue(simulation, rover, folder, terrain, deployed_at, spawned_ob
         drive_start_time_s=round(float(rover_status.get("drive_start_s", drive_start_s)), 3),
         end_time_s=round(float(end_time_s), 3),
         total_rescue_duration_s=round(float(end_time_s - rover_status.get("drive_start_s", drive_start_s)), 3),
+        total_sim_duration_s=round(float(end_time_s - rover_status.get("drive_start_s", drive_start_s)), 3),
+        uav_refinement_wait_s=round(float(rover_status.get("uav_refinement_wait_s", uav_refinement_wait_s)), 3),
+        rover_active_drive_s=round(float(rover_status.get(
+            "rover_active_drive_s",
+            max(0.0, (end_time_s - rover_status.get("drive_start_s", drive_start_s)) - uav_refinement_wait_s),
+        )), 3),
         final_position_xy_m=[round(float(final_pos[0]), 4), round(float(final_pos[1]), 4)],
         actual_path_length_m=round(path_length, 4),
         collisions=collisions,

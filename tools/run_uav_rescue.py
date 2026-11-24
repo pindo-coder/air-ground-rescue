@@ -701,7 +701,14 @@ def run(profile="full", detector="yolo", planner="igha_vctp",
     log = folder / "webots.log"
     print(f"Run: {folder}", flush=True)
 
-    wall_budget = max(480, (flight_duration + timeout + (160 if "refinement" in config and not reuse_map else 0)) * 4)
+    dyn_max_reqs = int(os.environ.get("UAV_DYNAMIC_REFINEMENT_MAX", "2"))
+    dyn_wait_cap_s = float(os.environ.get("UAV_DYNAMIC_REFINEMENT_WAIT_CAP_S", "70"))
+    dyn_sim_budget = (dyn_max_reqs * (dyn_wait_cap_s + 10.0)) if dynamic_refinement else 0.0
+    wall_budget = max(
+        480,
+        (flight_duration + timeout + dyn_sim_budget + (160 if "refinement" in config and not reuse_map else 0)) * 4.5,
+    )
+    t_wall_start = time.monotonic()
     try:
         result = subprocess.run(
             command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -714,6 +721,7 @@ def run(profile="full", detector="yolo", planner="igha_vctp",
                 world.unlink()
             except OSError:
                 pass
+    wall_clock_s = round(time.monotonic() - t_wall_start, 3)
 
     output = result.stdout
     log.write_text(output, encoding="utf-8")
@@ -721,6 +729,11 @@ def run(profile="full", detector="yolo", planner="igha_vctp",
         raise RuntimeError(f"Webots exited with code {result.returncode}. See {log}\n{output[-3000:]}")
 
     eval_summary = json.loads((folder / "evaluation/summary.json").read_text(encoding="utf-8"))
+    eval_summary["wall_clock_s"] = wall_clock_s
+    eval_summary["wall_budget_s"] = round(float(wall_budget), 1)
+    (folder / "evaluation/summary.json").write_text(
+        json.dumps(eval_summary, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
     rover_status = json.loads((folder / "rover/nav_status.json").read_text(encoding="utf-8"))
     victims_doc = (json.loads((folder / "aerial_victims.json").read_text(encoding="utf-8"))
                    if (folder / "aerial_victims.json").is_file() else {"candidates": []})

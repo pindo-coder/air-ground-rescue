@@ -408,10 +408,18 @@ def select_dynamic_patches(
             covered = [c for c in remaining if math.dist(grid.center(c), center) <= patch_radius_m]
             if not covered:
                 continue
-            near_cnt = sum(1 for c in covered if near_floor[c])
-            # Prefer patches with the most corridor unknown cells & strong contact with existing FREE floor.
+            # Proximity-weighted corridor value: strongly prioritize unknown bottleneck cells closest
+            # to the rover's pinch (decay 4.5 m) and immediately adjacent to confirmed FREE floor
+            # so Round 1 hits the active pinch rather than distant unknown pockets 6+ m away.
+            weighted_gain = 0.0
+            for c in covered:
+                dc = math.dist(grid.center(c), start_xy)
+                w = math.exp(-dc / 4.5)
+                if near_floor[c]:
+                    w *= 1.45 if dc <= 4.5 else 1.20
+                weighted_gain += w
             dist_to_rover = math.dist(center, start_xy)
-            score = len(covered) + 0.35 * near_cnt - 0.02 * dist_to_rover
+            score = weighted_gain * math.exp(-dist_to_rover / 12.0)
             if best is None or score > best[0]:
                 best = (score, center, covered)
         if best is None:

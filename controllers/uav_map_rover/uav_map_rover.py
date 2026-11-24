@@ -110,7 +110,7 @@ def _write_json_atomic(path, payload):
     temporary.replace(path)
 
 
-def drive_route(robot, folder, settings, grid, states, layers, selected_route):
+def drive_route(robot, folder, settings, grid, states, layers, selected_route, vctp=None):
     """Execute closed-loop tracking of a planned route using onboard sensors only."""
     rover_dir = folder / "rover"
     rover_dir.mkdir(parents=True, exist_ok=True)
@@ -194,6 +194,11 @@ def drive_route(robot, folder, settings, grid, states, layers, selected_route):
             seed=int(os.environ.get("UAV_LOCAL_SEED", "17")),
         )
     dynamic_refinement_enabled = os.environ.get("UAV_DYNAMIC_REFINEMENT") == "1"
+    map_file = folder / "uav_map.npz"
+    if vctp is None and map_file.is_file():
+        vctp = VctpChecker(FineTerrainSurface.from_uav_map(map_file))
+    per_wait_cap_s = float(os.environ.get("UAV_DYNAMIC_REFINEMENT_WAIT_CAP_S", "70"))
+    total_flight_budget_s = float(os.environ.get("UAV_DYNAMIC_REFINEMENT_FLIGHT_BUDGET_S", "130"))
     controller = RouteNavigationController(
         onboard_map=onboard_map,
         initial_route_xy=selected_route["route_xy_m"],
@@ -202,15 +207,19 @@ def drive_route(robot, folder, settings, grid, states, layers, selected_route):
         dynamic_refinement_enabled=dynamic_refinement_enabled,
         max_refinement_requests=int(os.environ.get("UAV_DYNAMIC_REFINEMENT_MAX", "2")),
         min_detour_saving_m=float(os.environ.get("UAV_DYNAMIC_REFINEMENT_MIN_SAVING_M", "4.5")),
+        vctp=vctp,
+        per_refinement_wait_cap_s=per_wait_cap_s,
+        total_refinement_budget_s=total_flight_budget_s,
     )
     req_file = folder / "dynamic_refinement_request.json"
     resp_file = folder / "dynamic_refinement_response.json"
-    map_file = folder / "uav_map.npz"
     handled_response_id = 0
 
     drive_start_s = robot.getTime()
     nav_budget_s = float(os.environ.get("UAV_NAV_TIMEOUT_S", "240"))
     nav_deadline_s = drive_start_s + nav_budget_s
+    rover_active_drive_s = 0.0
+    uav_refinement_wait_s = 0.0
     depth_h, depth_w = depth_cam.getHeight(), depth_cam.getWidth()
     depth_fov = depth_cam.getFov()
     num_layers = lidar.getNumberOfLayers()
@@ -278,11 +287,17 @@ def drive_route(robot, folder, settings, grid, states, layers, selected_route):
                     replan_count=controller.report.replan_count,
                 )))
 
+                if controller.state == "WAITING_UAV_REFINEMENT":
+                    # Pause rover drive budget 1:1 during UAV refinement wait (bounded by per_wait_cap_s).
+                    nav_deadline_s += dt
+                    uav_refinement_wait_s += dt
+                else:
+                    rover_active_drive_s += dt
+
                 if controller.pending_refinement_request is not None:
                     req_doc = controller.pending_refinement_request
                     controller.pending_refinement_request = None
                     _write_json_atomic(req_file, req_doc)
-                    nav_deadline_s += 55.0
                     rgb_cam.saveImage(str(rover_dir / f"uav_refinement_req_{req_doc['request_id']:02d}.jpg"), 90)
                     print(
                         f"[Map rover] Blocked -> requested live UAV refinement #{req_doc['request_id']} "
@@ -305,17 +320,19 @@ def drive_route(robot, folder, settings, grid, states, layers, selected_route):
                         layers["ground_z_m"] = new_gz
                         if new_cost is not None:
                             layers["planning_cost"] = new_cost
+                        vctp = VctpChecker(FineTerrainSurface.from_uav_map(map_file))
                         obs_enu_now = (
                             np.vstack((lidar_enu, rgbd_enu)) if (len(lidar_enu) and len(rgbd_enu))
                             else (lidar_enu if len(lidar_enu) else rgbd_enu)
                         )
                         unlocked = controller.apply_uav_refinement(
-                            now, pose_xyz[:2], obs_enu_now, new_states, new_gz, new_cost, response_meta=resp_doc,
+                            now, pose_xyz[:2], obs_enu_now, new_states, new_gz, new_cost,
+                            response_meta=resp_doc, new_vctp=vctp,
                         )
                         rgb_cam.saveImage(str(rover_dir / f"after_uav_refinement_{handled_response_id:02d}.jpg"), 90)
                         print(
                             f"[Map rover] Applied UAV refinement #{handled_response_id} at t={now:.1f}s: "
-                            f"newly_freed={resp_doc.get('newly_freed_cells', 0)}, unlocked={unlocked}, "
+                            f"newly_freed={resp_doc.get('newly_freed_cells', 0)}, route_verified={unlocked}, "
                             f"state={controller.state}.",
                             flush=True,
                         )
@@ -367,6 +384,10 @@ def drive_route(robot, folder, settings, grid, states, layers, selected_route):
         reason=controller.report.reason or None,
         drive_start_s=round(float(drive_start_s), 3),
         end_time_s=round(float(robot.getTime()), 3),
+        rover_active_drive_s=round(float(rover_active_drive_s), 3),
+        uav_refinement_wait_s=round(float(uav_refinement_wait_s), 3),
+        total_sim_duration_s=round(float(robot.getTime() - drive_start_s), 3),
+        clearing_mode=onboard_map.clearing_mode,
         final_pose_est_xy=[round(float(estimator.xyz[0]), 4), round(float(estimator.xyz[1]), 4)],
         replan_count=controller.report.replan_count,
         lidar_detection_frames=controller.report.lidar_detection_frames,
@@ -381,10 +402,13 @@ def drive_route(robot, folder, settings, grid, states, layers, selected_route):
         dynamic_refinement=(dict(
             enabled=dynamic_refinement_enabled,
             requests=controller.refinement_requests_sent,
-            unlocked_count=sum(1 for r in controller.refinement_history if r.get("unlocked")),
+            route_verified_count=controller.route_verified_count,
+            pinch_cleared_count=controller.pinch_cleared_count,
+            unlocked_count=controller.pinch_cleared_count,
             total_newly_freed_cells=sum(int(r.get("newly_freed_cells", 0)) for r in controller.refinement_history),
             total_uav_frames=sum(int(r.get("frames_captured", 0)) for r in controller.refinement_history),
             total_uav_flight_s=round(sum(float(r.get("flight_duration_s", 0.0)) for r in controller.refinement_history), 3),
+            total_wait_s=round(float(uav_refinement_wait_s), 3),
             history=controller.refinement_history,
         ) if dynamic_refinement_enabled else None),
     )
@@ -597,7 +621,7 @@ def run_rescue_mission(robot, folder, settings, grid, states, layers, map_file, 
                                 dual_summary=dual_sum,
                             )
                             _write_json_atomic(dyn_req_file, req_doc)
-                            nav_deadline_s += 75.0
+                            per_wait_cap_s = float(os.environ.get("UAV_DYNAMIC_REFINEMENT_WAIT_CAP_S", "70"))
                             print(
                                 f"[Map rover] Victim #{op['victim_candidate']['id']} behind UNKNOWN corridor -> "
                                 f"requested live UAV refinement #{req_id} ({len(patches)} patch(es)).",
@@ -605,7 +629,10 @@ def run_rescue_mission(robot, folder, settings, grid, states, layers, map_file, 
                             )
                             # Hold safely in place until UAV finishes oblique refinement & updates uav_map.npz.
                             resp_doc = None
+                            wait_elapsed_s = 0.0
                             while robot.step(period_ms) != -1:
+                                wait_elapsed_s += dt
+                                nav_deadline_s += dt
                                 for motor in motors:
                                     motor.setVelocity(0.0)
                                 g = np.asarray(gps.getValues(), dtype=float)
@@ -622,7 +649,7 @@ def run_rescue_mission(robot, folder, settings, grid, states, layers, map_file, 
                                     if cand_resp and int(cand_resp.get("request_id", 0)) == req_id:
                                         resp_doc = cand_resp
                                         break
-                                if robot.getTime() >= nav_deadline_s:
+                                if wait_elapsed_s >= per_wait_cap_s:
                                     break
                             if resp_doc is not None:
                                 with np.load(map_file, allow_pickle=False) as refined_data:
@@ -680,6 +707,7 @@ def run_rescue_mission(robot, folder, settings, grid, states, layers, map_file, 
                     goal_tolerance_m=0.28,
                     victim_ignore_xy=victim["mean_enu_m"],
                     victim_ignore_radius_m=0.80,
+                    vctp=vctp,
                 )
                 target_xy = np.asarray(victim["mean_enu_m"], dtype=float)
                 leg_start_s = robot.getTime()
@@ -1091,7 +1119,7 @@ def main():
         else:
             target_id = os.environ.get("UAV_NAV_GOAL")
             selected = next((r for r in routes if r["id"] == target_id), routes[0]) if target_id else routes[0]
-            drive_route(robot, folder, settings, grid, states, layers, selected)
+            drive_route(robot, folder, settings, grid, states, layers, selected, vctp=vctp)
 
 
 if __name__ == "__main__":

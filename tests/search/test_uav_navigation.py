@@ -213,6 +213,138 @@ class UavNavigationTests(unittest.TestCase):
         self.assertLess(est.speed_mps, 0.03)
         self.assertLess(est.yaw_rate_rad_s, 0.08)
 
+    def test_local_replan_vctp_hard_vetting_retries_and_rejects_unpassable(self):
+        from vctp import FineTerrainSurface, VctpChecker
+
+        grid = Grid((-5.0, -5.0), 0.5, (20, 20))
+        states = np.full(grid.shape, FREE, dtype=np.int8)
+        fine_grid = Grid(grid.origin, 0.125, (grid.shape[0] * 4, grid.shape[1] * 4))
+        fine_z = np.zeros(fine_grid.shape, dtype=float)
+        # 1) Localized single-row micro-bump in the middle of the direct path: VCTP retries must steer around it.
+        c_mid = fine_grid.cell((0.0, 0.0))
+        fine_z[c_mid[0] - 1:c_mid[0] + 2, c_mid[1] - 1:c_mid[1] + 2] = 0.28
+        vctp = VctpChecker(FineTerrainSurface(fine_grid, fine_z, grid, states))
+        omap = OnboardObstacleMap(grid, states, np.zeros(grid.shape), np.ones(grid.shape), rover_radius_m=0.40)
+
+        route, reason, meta = omap.replan_with_audit(
+            np.array([-2.5, 0.0]), np.array([2.5, 0.0]), vctp=vctp, start_yaw=0.0,
+        )
+        self.assertIsNotNone(route, f"Expected VCTP-verified bypass around micro-bump, got: {reason}")
+        self.assertTrue(meta["vctp_audited"])
+        self.assertTrue(meta["vctp_all_passed"])
+        self.assertEqual(meta["audit"]["fail_count"], 0)
+        self.assertEqual(meta["audit"]["unknown_count"], 0)
+
+        # 2) Full wall of fine bumps across the entire corridor while coarse states stay FREE -> MUST reject!
+        fine_z_wall = np.zeros(fine_grid.shape, dtype=float)
+        fine_z_wall[:, c_mid[1]:c_mid[1] + 2] = 0.30
+        vctp_wall = VctpChecker(FineTerrainSurface(fine_grid, fine_z_wall, grid, states))
+        no_route, rej_reason, rej_meta = omap.replan_with_audit(
+            np.array([-2.5, 0.0]), np.array([2.5, 0.0]), vctp=vctp_wall, start_yaw=0.0,
+        )
+        self.assertIsNone(no_route)
+        self.assertTrue(rej_reason.startswith("REPLAN_VCTP_REJECTED"))
+        self.assertFalse(rej_meta["vctp_all_passed"])
+
+    def test_dynamic_refinement_five_stage_accounting_directed_gate_and_wait_timeout(self):
+        from survey_refinement import select_dynamic_patches
+        from vctp import FineTerrainSurface, VctpChecker
+
+        # 12 m x 8 m grid: south corridor FREE (rows 2..6), north bypass UNKNOWN (rows 7..13).
+        coarse = Grid.from_bounds([[0.0, 0.0], [12.0, 8.0]], 0.5)
+        states = np.full(coarse.shape, UNKNOWN, dtype=np.int8)
+        states[2:7, 2:22] = FREE
+        states[7:14, 2:5] = FREE
+        states[7:14, 19:22] = FREE
+        gz = np.where(states == FREE, 0.0, np.nan)
+        fine_grid = Grid.from_bounds([[0.0, 0.0], [12.0, 8.0]], 0.125)
+        omap = OnboardObstacleMap(coarse, states, gz, None, rover_radius_m=0.40)
+
+        # Stamp a barrier at x = 6.0 m across south corridor.
+        barrier_pts = np.array([[6.0, y] for y in np.linspace(1.1, 3.4, 24)])
+        for _ in range(3):
+            omap.update(np.array([4.5, 2.25]), barrier_pts, np.empty((0, 2)))
+
+        # Proximity weighting: nearest unknown pinch cells near x=4.5 must be preferred over distant ones.
+        patches, _ = select_dynamic_patches(
+            coarse, omap.coarse_effective_states, gz,
+            start_xy=np.array([4.5, 2.25]), goal_xy=np.array([10.0, 2.25]),
+            rover_radius_m=0.40, max_patches=1,
+        )
+        self.assertEqual(len(patches), 1)
+        self.assertLess(math.dist(patches[0]["xy_m"], [4.5, 2.25]), 4.5)
+
+        vctp0 = VctpChecker(FineTerrainSurface(fine_grid, np.zeros(fine_grid.shape), coarse, states))
+        ctrl = RouteNavigationController(
+            omap, np.array([[2.0, 2.25], [6.0, 2.25], [10.0, 2.25]]), np.array([10.0, 2.25]),
+            dynamic_refinement_enabled=True, max_refinement_requests=2,
+            vctp=vctp0, per_refinement_wait_cap_s=5.0,
+        )
+        # Trigger refinement request #1.
+        ctrl.step(
+            now=10.0, dt=0.1, pose_xyz=np.array([4.5, 2.25, 0.0]), rpy=(0.0, 0.0, 0.0),
+            speed_mps=0.0, yaw_rate_rad_s=0.0,
+            lidar_body_xy=np.empty((0, 2)), lidar_enu_xy=np.empty((0, 2)),
+            rgbd_body_xy=np.empty((0, 2)), rgbd_enu_xy=np.empty((0, 2)),
+        )
+        self.assertEqual(ctrl.state, "WAITING_UAV_REFINEMENT")
+
+        # Unlock north bypass (detour moves AWAY from goal first: north then east!).
+        refined_states = states.copy()
+        refined_states[7:14, 5:19] = FREE
+        refined_gz = np.where(refined_states == FREE, 0.0, np.nan)
+        vctp1 = VctpChecker(FineTerrainSurface(fine_grid, np.zeros(fine_grid.shape), coarse, refined_states))
+        verified = ctrl.apply_uav_refinement(
+            now=12.0, pose_xy=np.array([4.5, 2.25]), local_obstacles_enu=np.empty((0, 2)),
+            new_prior_states=refined_states, new_ground_z_m=refined_gz,
+            response_meta=dict(request_id=1, frames_captured=12, flight_duration_s=10.0, patches=patches),
+            new_vctp=vctp1,
+        )
+        self.assertTrue(verified)
+        self.assertEqual(ctrl.route_verified_count, 1)
+        # Before moving, pinch_cleared MUST still be 0 (not conflated with ROUTE_VERIFIED!).
+        self.assertEqual(ctrl.pinch_cleared_count, 0)
+        self.assertFalse(ctrl.refinement_history[-1]["pinch_cleared"])
+        self.assertIsNotNone(ctrl.active_pinch_gate)
+
+        # Simulate rover driving along the verified north bypass past the directed downstream gate.
+        gate = ctrl.active_pinch_gate
+        t_sim = 13.0
+        for pt in ctrl.route_xy[1:]:
+            t_sim += 0.5
+            ctrl.step(
+                now=t_sim, dt=0.1, pose_xyz=np.array([pt[0], pt[1], 0.0]), rpy=(0.0, 0.0, 0.0),
+                speed_mps=0.3, yaw_rate_rad_s=0.0,
+                lidar_body_xy=np.empty((0, 2)), lidar_enu_xy=np.empty((0, 2)),
+                rgbd_body_xy=np.empty((0, 2)), rgbd_enu_xy=np.empty((0, 2)),
+            )
+            if ctrl.pinch_cleared_count == 1:
+                break
+        self.assertEqual(ctrl.pinch_cleared_count, 1)
+        self.assertTrue(ctrl.refinement_history[-1]["pinch_cleared"])
+        self.assertEqual(ctrl.refinement_history[-1]["outcome"], "PINCH_CLEARED")
+        ev_types = [e["type"] for e in ctrl.report.events]
+        self.assertIn("UAV_REFINEMENT_MAP_MERGED", ev_types)
+        self.assertIn("UAV_REFINEMENT_ROUTE_VERIFIED", ev_types)
+        self.assertIn("UAV_REFINEMENT_PINCH_CLEARED", ev_types)
+        self.assertNotIn("UAV_REFINEMENT_UNLOCKED", ev_types)
+
+        # Wait timeout test: if UAV never replies past per_refinement_wait_cap_s -> STOPPING_SAFE.
+        omap_to = OnboardObstacleMap(coarse, states, gz, None, rover_radius_m=0.40)
+        for _ in range(3):
+            omap_to.update(np.array([4.5, 2.25]), barrier_pts, np.empty((0, 2)))
+        ctrl_to = RouteNavigationController(
+            omap_to, np.array([[2.0, 2.25], [6.0, 2.25], [10.0, 2.25]]), np.array([10.0, 2.25]),
+            dynamic_refinement_enabled=True, per_refinement_wait_cap_s=2.0,
+        )
+        ctrl_to.step(10.0, 0.1, np.array([4.5, 2.25, 0.0]), (0.0, 0.0, 0.0), 0.0, 0.0,
+                     np.empty((0, 2)), np.empty((0, 2)), np.empty((0, 2)), np.empty((0, 2)))
+        self.assertEqual(ctrl_to.state, "WAITING_UAV_REFINEMENT")
+        ctrl_to.step(12.5, 0.1, np.array([4.5, 2.25, 0.0]), (0.0, 0.0, 0.0), 0.0, 0.0,
+                     np.empty((0, 2)), np.empty((0, 2)), np.empty((0, 2)), np.empty((0, 2)))
+        self.assertEqual(ctrl_to.state, "STOPPING_SAFE")
+        self.assertIn("WAIT_TIMEOUT", ctrl_to.pending_stop_reason)
+
 
 if __name__ == "__main__":
     unittest.main()

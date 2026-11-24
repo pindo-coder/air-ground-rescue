@@ -16,6 +16,7 @@ import math
 
 import numpy as np
 from PIL import Image
+from scipy.ndimage import maximum_filter, minimum_filter
 
 from survey_map import FREE, Grid
 
@@ -81,6 +82,23 @@ class FineTerrainSurface:
         self._oy = float(self.fine_grid.origin[1])
         self._inv_res = 1.0 / float(self.fine_grid.resolution)
         self._rows, self._cols = self.fine_grid.shape
+        self._roughness_pen_cache = None
+
+    def roughness_penalty(self) -> np.ndarray:
+        """Cached 3x3 fine-elevation roughness cost hint to guide 2D A* away from micro-obstacles."""
+        if self._roughness_pen_cache is None:
+            fz = self._free_z
+            valid = np.isfinite(fz)
+            if np.any(valid):
+                hi = maximum_filter(np.where(valid, fz, -1e6), size=3)
+                lo = minimum_filter(np.where(valid, fz, 1e6), size=3)
+                span = np.where(valid & (hi > -1e5) & (lo < 1e5), hi - lo, 0.0)
+                self._roughness_pen_cache = np.where(
+                    valid, np.clip((span - 0.055) * 28.0, 0.0, 12.0), 8.0
+                ).astype(float)
+            else:
+                self._roughness_pen_cache = np.zeros(self.fine_grid.shape, dtype=float)
+        return self._roughness_pen_cache
 
     @classmethod
     def from_uav_map(cls, map_path, dsm_fallback_path=None):

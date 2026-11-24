@@ -8,6 +8,7 @@ from collections import deque
 from dataclasses import dataclass, field
 import heapq
 import math
+from time import perf_counter
 
 import numpy as np
 from scipy.ndimage import binary_dilation, distance_transform_edt
@@ -453,6 +454,9 @@ class OnboardObstacleMap:
         promoted_free = (self.prior_states == UNKNOWN) & (new_states == FREE)
         newly_blocked = (self.prior_states == UNKNOWN) & (new_states == BLOCKED)
         changed = promoted_free | newly_blocked
+        self.last_newly_freed_fine = np.repeat(
+            np.repeat(promoted_free, self.subdiv, axis=0), self.subdiv, axis=1
+        )
         if np.any(changed):
             self.prior_states[promoted_free] = FREE
             self.prior_states[newly_blocked] = BLOCKED
@@ -469,6 +473,7 @@ class OnboardObstacleMap:
             self.fine_prior = np.repeat(
                 np.repeat(self.prior_states, self.subdiv, axis=0), self.subdiv, axis=1
             )
+            self.map_version += 1
             self._dirty = True
         return int(np.count_nonzero(promoted_free))
 
@@ -727,58 +732,229 @@ class OnboardObstacleMap:
                             return True, f"ONBOARD_OBSTACLE_ON_ROUTE@wp{i}"
         return False, ""
 
-    def replan(self, rover_xy, goal_xy, local_obstacles_enu=None):
-        """Replan on the fine 0.125 m confirmed-FREE grid excluding onboard obstacles.
+    def _route_uses_newly_freed(self, route_xy):
+        if route_xy is None or len(route_xy) == 0 or not np.any(self.last_newly_freed_fine):
+            return False
+        for pt in route_xy:
+            fc = self.fine_grid.cell(pt)
+            if self.fine_grid.contains(fc) and self.last_newly_freed_fine[fc]:
+                return True
+        return False
 
-        Returns (route_xy or None, reason_str).
+    def replan_with_audit(self, rover_xy, goal_xy, local_obstacles_enu=None,
+                          vctp=None, start_yaw=None, max_vctp_retries=3):
+        """Replan on 0.125 m confirmed-FREE grid with uncached PATH+SWEEP VCTP hard vetting.
+
+        Returns `(route_xy or None, reason_str, audit_meta_dict)`.
+        Never allows recovery anchors or A* candidates to bypass VCTP when `vctp` is supplied.
         """
+        t0 = perf_counter()
         rover_xy = np.asarray(rover_xy, dtype=float)
         goal_xy = np.asarray(goal_xy, dtype=float)
         usable = self.usable_mask
-        # Add soft repulsion near onboard obstacles and prior boundaries so detours stay centered
-        # well clear of tree trunks and rock corners rather than hugging narrow edges.
         base_cost = np.ones(self.fine_grid.shape, dtype=float) if self.fine_cost is None else self.fine_cost.copy()
         edge_pen = np.where(self._clearance_cache < 0.75, 1.6 * (0.75 - self._clearance_cache) / 0.35, 0.0)
         plan_cost = base_cost + edge_pen
+        if vctp is not None and vctp.surface.fine_grid.shape == self.fine_grid.shape:
+            plan_cost = plan_cost + vctp.surface.roughness_penalty()
 
-        try:
-            raw = _astar_on_mask(self.fine_grid, usable, rover_xy, goal_xy, plan_cost)
-            return self._thin_route(raw, spacing_m=0.25), "REPLANNED_DIRECT"
-        except ValueError as direct_err:
-            rover_fcell = self.fine_grid.cell(rover_xy)
-            if not (self.fine_grid.contains(rover_fcell) and usable[rover_fcell]):
-                candidates = []
-                for dr in range(-5, 6):
-                    for dc in range(-5, 6):
-                        cand = (rover_fcell[0] + dr, rover_fcell[1] + dc)
-                        if self.fine_grid.contains(cand) and usable[cand]:
-                            center = self.fine_grid.center(cand)
-                            d = float(np.linalg.norm(center - rover_xy))
-                            if d <= 0.70 and self._segment_confirmed_free(rover_xy, center, local_obstacles_enu):
-                                candidates.append((d, center))
-                for _, anchor in sorted(candidates, key=lambda item: item[0]):
-                    try:
-                        raw = _astar_on_mask(self.fine_grid, usable, anchor, goal_xy, plan_cost)
-                        thinned = self._thin_route(raw, spacing_m=0.25)
-                        return np.vstack((rover_xy[None, :], thinned)), "REPLANNED_FROM_NEAREST_CONFIRMED"
-                    except ValueError:
-                        continue
+        rover_fcell = self.fine_grid.cell(rover_xy)
+        goal_fcell = self.fine_grid.cell(goal_xy)
+        forbidden = np.zeros(self.fine_grid.shape, dtype=bool)
+        max_attempts = max(1, int(max_vctp_retries)) if vctp is not None else 1
 
-            has_onboard = bool(np.any(self.fine_onboard_blocked))
-            near_unknown = False
-            for r, c in map(tuple, np.argwhere(self.onboard_blocked)):
-                r0, r1 = max(0, r - 3), min(self.grid.shape[0], r + 4)
-                c0, c1 = max(0, c - 3), min(self.grid.shape[1], c + 4)
-                if np.any(self.prior_states[r0:r1, c0:c1] == UNKNOWN):
-                    near_unknown = True
-                    break
-            if has_onboard and near_unknown:
-                return None, ("OBSTACLE_BLOCKED_NO_CONFIRMED_DETOUR: onboard obstacle blocks "
-                              "corridor; detour would enter unconfirmed (unknown) terrain")
-            if has_onboard:
-                return None, ("OBSTACLE_BLOCKED_NO_CONFIRMED_DETOUR: onboard obstacle blocks "
-                              "all confirmed traversable routes to goal")
-            return None, f"UNCONFIRMED_OR_BLOCKED_ROUTE: {direct_err}"
+        last_vctp_audit = None
+        last_vctp_reason = None
+        last_direct_err = None
+        attempts_run = 0
+
+        def _generate_candidate(mask_try):
+            nonlocal last_direct_err
+            try:
+                raw = _astar_on_mask(self.fine_grid, mask_try, rover_xy, goal_xy, plan_cost)
+                thinned = self._thin_route(raw, spacing_m=0.25)
+                if len(thinned) >= 1:
+                    thinned = thinned.copy()
+                    thinned[0] = rover_xy
+                return thinned, "REPLANNED_DIRECT"
+            except ValueError as direct_err:
+                last_direct_err = direct_err
+                if not (self.fine_grid.contains(rover_fcell) and mask_try[rover_fcell]):
+                    candidates = []
+                    for dr in range(-5, 6):
+                        for dc in range(-5, 6):
+                            cand = (rover_fcell[0] + dr, rover_fcell[1] + dc)
+                            if self.fine_grid.contains(cand) and mask_try[cand]:
+                                center = self.fine_grid.center(cand)
+                                d = float(np.linalg.norm(center - rover_xy))
+                                if d <= 0.70 and self._segment_confirmed_free(rover_xy, center, local_obstacles_enu):
+                                    candidates.append((d, center))
+                    for _, anchor in sorted(candidates, key=lambda item: item[0]):
+                        try:
+                            raw = _astar_on_mask(self.fine_grid, mask_try, anchor, goal_xy, plan_cost)
+                            thinned = self._thin_route(raw, spacing_m=0.25)
+                            return np.vstack((rover_xy[None, :], thinned)), "REPLANNED_FROM_NEAREST_CONFIRMED"
+                        except ValueError:
+                            continue
+                return None, None
+
+        for attempt in range(max_attempts):
+            attempts_run = attempt + 1
+            mask_try = usable & (~forbidden)
+            candidate, detail = _generate_candidate(mask_try)
+            if candidate is None:
+                break
+
+            if vctp is None:
+                elapsed_ms = round((perf_counter() - t0) * 1000.0, 3)
+                meta = dict(
+                    vctp_audited=False,
+                    vctp_all_passed=True,
+                    retries=attempt,
+                    detail=detail,
+                    uses_newly_freed=self._route_uses_newly_freed(candidate),
+                    elapsed_ms=elapsed_ms,
+                    audit=None,
+                )
+                self.last_replan_audit = meta
+                return candidate, detail, meta
+
+            audit = vctp.audit_path_and_sweep(
+                candidate,
+                start_yaw=start_yaw,
+                max_trans_step_m=0.0625,
+                max_yaw_step_rad=math.radians(7.5),
+            )
+            if audit["all_passed"]:
+                elapsed_ms = round((perf_counter() - t0) * 1000.0, 3)
+                meta = dict(
+                    vctp_audited=True,
+                    vctp_all_passed=True,
+                    retries=attempt,
+                    detail=detail,
+                    uses_newly_freed=self._route_uses_newly_freed(candidate),
+                    elapsed_ms=elapsed_ms,
+                    audit=audit,
+                )
+                self.last_replan_audit = meta
+                return candidate, detail, meta
+
+            last_vctp_audit = audit
+            ff = audit.get("first_failure") or {}
+            last_vctp_reason = (
+                f"{ff.get('status', 'FAIL')} {ff.get('reason', 'VCTP_FAILED')}@{ff.get('kind', 'path')}"
+            )
+            # Mask failed/unknown fine cells (radius 0.25 m) for constrained re-search.
+            bad_pts = list(audit.get("failed_xy_m", [])) + list(audit.get("unknown_xy_m", []))
+            if ff.get("kind") == "entry_sweep" and len(candidate) >= 2:
+                # Force an alternative initial departure heading when the entry turn sweep fails.
+                bad_pts.append(candidate[1].tolist())
+            masked_any = False
+            mask_r = 0.18
+            pad_cells = max(1, int(math.ceil(mask_r / self.fine_grid.resolution)))
+            for bx, by in bad_pts:
+                bc = self.fine_grid.cell((bx, by))
+                for dr in range(-pad_cells, pad_cells + 1):
+                    for dc in range(-pad_cells, pad_cells + 1):
+                        rc = (bc[0] + dr, bc[1] + dc)
+                        if not self.fine_grid.contains(rc) or rc == rover_fcell or rc == goal_fcell:
+                            continue
+                        if float(np.linalg.norm(self.fine_grid.center(rc) - np.array([bx, by]))) <= mask_r:
+                            if not forbidden[rc]:
+                                forbidden[rc] = True
+                                masked_any = True
+            if not masked_any:
+                break
+
+        if last_vctp_reason is not None and vctp is not None:
+            # Tier-2 bounded heading-aware fallback (forward + turn-in-place only) on exact 0.125 m
+            # onboard obstacle mask: resolves heading-sensitive terrain ridges that 2D A* cannot orient
+            # across, while enforcing the exact same uncached PATH+SWEEP VCTP hard gate.
+            try:
+                from igha_star import plan_igha_star
+            except Exception:
+                plan_igha_star = None
+            if plan_igha_star is not None:
+                ig_res = plan_igha_star(
+                    self.grid,
+                    self.prior_states,
+                    vctp,
+                    rover_xy,
+                    goal_xy,
+                    self.rover_radius_m,
+                    start_yaw=(0.0 if start_yaw is None else float(start_yaw)),
+                    max_expansions=4500,
+                    fine_usable_mask=usable,
+                    fine_grid=self.fine_grid,
+                    allow_reverse=False,
+                )
+                ig_vctp = ig_res.get("vctp") or {}
+                if ig_res.get("status") == "PLANNED" and bool(ig_vctp.get("dense_all_passed")):
+                    ig_route = np.asarray(ig_res["route_xy_m"], dtype=float)
+                    elapsed_ms = round((perf_counter() - t0) * 1000.0, 3)
+                    meta = dict(
+                        vctp_audited=True,
+                        vctp_all_passed=True,
+                        retries=attempts_run,
+                        detail="REPLANNED_IGHA_VCTP",
+                        uses_newly_freed=self._route_uses_newly_freed(ig_route),
+                        elapsed_ms=elapsed_ms,
+                        audit=ig_vctp,
+                    )
+                    self.last_replan_audit = meta
+                    return ig_route, "REPLANNED_IGHA_VCTP", meta
+
+        elapsed_ms = round((perf_counter() - t0) * 1000.0, 3)
+        if last_vctp_reason is not None:
+            reason = f"REPLAN_VCTP_REJECTED: {last_vctp_reason}"
+            meta = dict(
+                vctp_audited=True,
+                vctp_all_passed=False,
+                retries=attempts_run,
+                detail="REPLAN_VCTP_REJECTED",
+                uses_newly_freed=False,
+                elapsed_ms=elapsed_ms,
+                audit=last_vctp_audit,
+            )
+            self.last_replan_audit = meta
+            return None, reason, meta
+
+        has_onboard = bool(np.any(self.fine_onboard_blocked))
+        near_unknown = False
+        for r, c in map(tuple, np.argwhere(self.onboard_blocked)):
+            r0, r1 = max(0, r - 3), min(self.grid.shape[0], r + 4)
+            c0, c1 = max(0, c - 3), min(self.grid.shape[1], c + 4)
+            if np.any(self.prior_states[r0:r1, c0:c1] == UNKNOWN):
+                near_unknown = True
+                break
+        if has_onboard and near_unknown:
+            reason = ("OBSTACLE_BLOCKED_NO_CONFIRMED_DETOUR: onboard obstacle blocks "
+                      "corridor; detour would enter unconfirmed (unknown) terrain")
+        elif has_onboard:
+            reason = ("OBSTACLE_BLOCKED_NO_CONFIRMED_DETOUR: onboard obstacle blocks "
+                      "all confirmed traversable routes to goal")
+        else:
+            reason = f"UNCONFIRMED_OR_BLOCKED_ROUTE: {last_direct_err}"
+        meta = dict(
+            vctp_audited=bool(vctp is not None),
+            vctp_all_passed=False,
+            retries=attempts_run,
+            detail="NO_CANDIDATE",
+            uses_newly_freed=False,
+            elapsed_ms=elapsed_ms,
+            audit=last_vctp_audit,
+        )
+        self.last_replan_audit = meta
+        return None, reason, meta
+
+    def replan(self, rover_xy, goal_xy, local_obstacles_enu=None,
+               vctp=None, start_yaw=None, max_vctp_retries=3):
+        """Backward-compatible wrapper returning `(route_xy or None, reason_str)`."""
+        route, reason, _ = self.replan_with_audit(
+            rover_xy, goal_xy, local_obstacles_enu,
+            vctp=vctp, start_yaw=start_yaw, max_vctp_retries=max_vctp_retries,
+        )
+        return route, reason
 
     @staticmethod
     def _thin_route(route, spacing_m=0.25):
@@ -1018,12 +1194,14 @@ class RouteNavigationController:
                  local_planner=None, settle_time_s=1.5, settle_speed_mps=0.03,
                  settle_yaw_rate=0.08, goal_tolerance_m=0.32, lookahead_m=0.80,
                  dynamic_refinement_enabled=False, max_refinement_requests=2,
-                 min_detour_saving_m=15.0, victim_ignore_xy=None, victim_ignore_radius_m=0.95):
+                 min_detour_saving_m=15.0, victim_ignore_xy=None, victim_ignore_radius_m=0.95,
+                 vctp=None, per_refinement_wait_cap_s=70.0, total_refinement_budget_s=130.0):
         self.onboard_map = onboard_map
         self.route_xy = np.asarray(initial_route_xy, dtype=float).copy()
         self.route_history = [self.route_xy.tolist()]
         self.goal_xy = np.asarray(goal_xy, dtype=float).copy()
         self.local_planner = local_planner or RuleLocalPlanner(goal_tolerance_m=goal_tolerance_m)
+        self.vctp = vctp
         self.settle_time_s = float(settle_time_s)
         self.settle_speed_mps = float(settle_speed_mps)
         self.settle_yaw_rate = float(settle_yaw_rate)
@@ -1032,21 +1210,30 @@ class RouteNavigationController:
         self.dynamic_refinement_enabled = bool(dynamic_refinement_enabled)
         self.max_refinement_requests = int(max_refinement_requests)
         self.min_detour_saving_m = float(min_detour_saving_m)
+        self.per_refinement_wait_cap_s = float(per_refinement_wait_cap_s)
+        self.total_refinement_budget_s = float(total_refinement_budget_s)
         self.victim_ignore_xy = (None if victim_ignore_xy is None
                                  else np.asarray(victim_ignore_xy[:2], dtype=float))
         self.victim_ignore_radius_m = float(victim_ignore_radius_m)
 
         self.waypoint_idx = 0
         self.prev_cmd = (0.0, 0.0)
+        self._current_yaw = None
         self.report = NavigationReport(status="RUNNING")
         self.state = "TRACKING"
         self.pending_stop_reason = ""
         self.pending_refinement_request = None
         self.active_refinement_id = None
+        self.active_pinch_context = None
+        self.active_pinch_gate = None
         self.refinement_requests_sent = 0
         self.refinement_history = []
         self.requested_patch_centers = []
         self.refinement_had_fallback_route = False
+        self.total_refinement_wait_s = 0.0
+        self.total_refinement_flight_s = 0.0
+        self.route_verified_count = 0
+        self.pinch_cleared_count = 0
 
         self.stationary_s = 0.0
         self.blocked_s = 0.0
@@ -1061,12 +1248,124 @@ class RouteNavigationController:
         seg = self.route_xy[i0:]
         return float(np.linalg.norm(np.diff(seg, axis=0), axis=1).sum()) if len(seg) > 1 else 0.0
 
-    def _try_request_uav_refinement(self, now, pose_xy, trigger_reason, conservative_len=None, dilate_onboard=False):
+    def _same_pinch_failed_previously(self, pose_xy, radius_m=1.5):
+        for rec in self.refinement_history:
+            pxy = rec.get("pinch_xy_m")
+            if pxy is None:
+                continue
+            if float(np.linalg.norm(np.asarray(pxy, dtype=float) - pose_xy)) < radius_m:
+                if not rec.get("route_verified") or not rec.get("pinch_cleared"):
+                    return True
+        return False
+
+    def _build_directed_pinch_gate(self, req_id, history_idx, pinch_xy, route_xy, pre_goal_dist_m):
+        """Construct a directed downstream gate along the newly verified detour route."""
+        pts = np.asarray(route_xy, dtype=float)
+        if len(pts) < 2:
+            return None
+        segs = np.diff(pts, axis=0)
+        seg_lens = np.linalg.norm(segs, axis=1)
+        cum_s = np.concatenate(([0.0], np.cumsum(seg_lens)))
+        total_len = float(cum_s[-1])
+        if total_len < 0.35:
+            return None
+
+        # Prefer the downstream exit of newly freed cells along the first 65% of the verified detour.
+        newly_indices = []
+        if np.any(self.onboard_map.last_newly_freed_fine):
+            for idx, pt in enumerate(pts):
+                if cum_s[idx] > 0.65 * total_len:
+                    break
+                fc = self.onboard_map.fine_grid.cell(pt)
+                if self.onboard_map.fine_grid.contains(fc) and self.onboard_map.last_newly_freed_fine[fc]:
+                    if float(np.linalg.norm(pt - pinch_xy)) >= 0.75:
+                        newly_indices.append(idx)
+
+        if newly_indices:
+            gate_idx = min(len(pts) - 1, newly_indices[-1] + 1)
+        else:
+            target_arc = min(2.0, max(0.8, 0.40 * total_len))
+            gate_idx = int(np.searchsorted(cum_s, target_arc))
+            gate_idx = min(max(1, gate_idx), len(pts) - 1)
+
+        if gate_idx < len(pts) - 1:
+            t_vec = pts[gate_idx + 1] - pts[gate_idx]
+        else:
+            t_vec = pts[gate_idx] - pts[gate_idx - 1]
+        t_norm = float(np.linalg.norm(t_vec))
+        tangent = (t_vec / t_norm) if t_norm > 1e-6 else np.array([1.0, 0.0])
+        rem_after_gate = max(0.0, total_len - float(cum_s[gate_idx]))
+        req_sustained = min(1.0, max(0.35, 0.50 * rem_after_gate))
+        return dict(
+            request_id=req_id,
+            history_idx=history_idx,
+            pinch_xy=np.asarray(pinch_xy, dtype=float).copy(),
+            gate_idx=int(gate_idx),
+            gate_xy=pts[gate_idx].copy(),
+            gate_tangent=tangent,
+            gate_arc_m=round(float(cum_s[gate_idx]), 3),
+            required_sustained_m=round(float(req_sustained), 3),
+            pre_goal_dist_m=float(pre_goal_dist_m),
+            crossed_gate=False,
+            crossed_s=None,
+            crossed_xy=None,
+            sustained_m=0.0,
+        )
+
+    def _update_pinch_gate(self, now, pose_xy, dist_to_goal, arrived=False):
+        """Advance directed downstream gate tracking; mark PINCH_CLEARED only on actual traversal."""
+        gate = self.active_pinch_gate
+        if gate is None:
+            return
+        pose_xy = np.asarray(pose_xy, dtype=float)
+        if not gate["crossed_gate"]:
+            signed_along = float(np.dot(pose_xy - gate["gate_xy"], gate["gate_tangent"]))
+            dist_to_gate = float(np.linalg.norm(pose_xy - gate["gate_xy"]))
+            dist_from_pinch = float(np.linalg.norm(pose_xy - gate["pinch_xy"]))
+            crossed = (
+                (signed_along >= 0.0 and dist_to_gate <= 1.25 and dist_from_pinch >= 0.80)
+                or (self.waypoint_idx > gate["gate_idx"] and dist_from_pinch >= 1.10)
+                or arrived
+            )
+            if crossed:
+                gate["crossed_gate"] = True
+                gate["crossed_s"] = float(now)
+                gate["crossed_xy"] = pose_xy.copy()
+
+        if gate["crossed_gate"]:
+            post_disp = float(np.linalg.norm(pose_xy - gate["crossed_xy"]))
+            gate["sustained_m"] = max(gate["sustained_m"], post_disp)
+            if gate["sustained_m"] >= gate["required_sustained_m"] or arrived:
+                rec = self.refinement_history[gate["history_idx"]]
+                rec["pinch_cleared"] = True
+                rec["pinch_cleared_at_s"] = round(float(now), 3)
+                rec["outcome"] = "PINCH_CLEARED"
+                rec["sustained_post_gate_m"] = round(float(gate["sustained_m"]), 3)
+                rec["aux_goal_dist_delta_m"] = round(float(gate["pre_goal_dist_m"] - dist_to_goal), 3)
+                self.pinch_cleared_count += 1
+                self._record_event(
+                    now, "UAV_REFINEMENT_PINCH_CLEARED",
+                    request_id=gate["request_id"],
+                    pinch_xy_m=gate["pinch_xy"].tolist(),
+                    gate_xy_m=gate["gate_xy"].tolist(),
+                    sustained_post_gate_m=rec["sustained_post_gate_m"],
+                    aux_goal_dist_delta_m=rec["aux_goal_dist_delta_m"],
+                    rover_xy=pose_xy.tolist(),
+                )
+                self.active_pinch_gate = None
+
+    def _try_request_uav_refinement(self, now, pose_xy, trigger_reason, conservative_len=None,
+                                    dilate_onboard=False, allow_followup_same_pinch=False):
         """Event-triggered mid-mission UAV refinement request when blocked, stalled, or forced into huge detour."""
         if not self.dynamic_refinement_enabled:
             return False
         if self.refinement_requests_sent >= self.max_refinement_requests:
             return False
+        if self.total_refinement_flight_s >= self.total_refinement_budget_s:
+            return False
+        if not allow_followup_same_pinch and self._same_pinch_failed_previously(pose_xy):
+            return False
+
         query_states = self.onboard_map.coarse_effective_states
         if dilate_onboard:
             onb = self.onboard_map.onboard_blocked
@@ -1091,7 +1390,7 @@ class RouteNavigationController:
             max_patches=2,
             exclude_centers=self.requested_patch_centers,
         )
-        if not patches:
+        if dual_summary.get("optimistic_status") != "PLANNED" or not patches:
             return False
         if conservative_len is not None:
             opt_len = dual_summary.get("optimistic_length_m")
@@ -1106,10 +1405,24 @@ class RouteNavigationController:
             self.requested_patch_centers.append(tuple(p["xy_m"]))
         req_id = self.refinement_requests_sent
         self.active_refinement_id = req_id
-        self.refinement_had_fallback_route = conservative_len is not None
+        had_route = (conservative_len is not None) or dilate_onboard
+        pre_len = (float(conservative_len) if conservative_len is not None
+                   else (self._remaining_route_length() if had_route else None))
+        self.refinement_had_fallback_route = had_route
+        self.active_pinch_context = dict(
+            request_id=req_id,
+            requested_s=float(now),
+            pinch_xy=np.asarray(pose_xy, dtype=float).copy(),
+            pre_route_len_m=pre_len,
+            had_route=had_route,
+            pre_goal_dist_m=float(np.linalg.norm(self.goal_xy - pose_xy)),
+            pre_map_version=int(self.onboard_map.map_version),
+            trigger_reason=trigger_reason,
+        )
         req_payload = dict(
             request_id=req_id,
             created_s=round(float(now), 3),
+            map_version=int(self.onboard_map.map_version),
             trigger_reason=trigger_reason,
             rover_xy_m=[round(float(pose_xy[0]), 3), round(float(pose_xy[1]), 3)],
             goal_xy_m=[round(float(self.goal_xy[0]), 3), round(float(self.goal_xy[1]), 3)],
@@ -1122,8 +1435,10 @@ class RouteNavigationController:
         self._record_event(
             now, "UAV_REFINEMENT_REQUESTED",
             request_id=req_id,
+            map_version=int(self.onboard_map.map_version),
             trigger=trigger_reason,
             patches=patches,
+            pre_route_len_m=round(pre_len, 3) if pre_len is not None else None,
             optimistic_length_m=dual_summary.get("optimistic_length_m"),
             corridor_unknown_cells=dual_summary.get("corridor_unknown_cell_count"),
             rover_xy=pose_xy.tolist(),
@@ -1132,58 +1447,165 @@ class RouteNavigationController:
 
     def apply_uav_refinement(self, now, pose_xy, local_obstacles_enu,
                              new_prior_states, new_ground_z_m, new_planning_cost=None,
-                             response_meta=None):
-        """Ingest incremental UAV refinement patch and replan immediately."""
+                             response_meta=None, new_vctp=None):
+        """Ingest incremental UAV refinement patch, audit candidate route, and set downstream gate."""
         pose_xy = np.asarray(pose_xy, dtype=float)
-        newly_freed = self.onboard_map.merge_uav_refinement(
-            new_prior_states, new_ground_z_m, new_planning_cost,
-        )
+        meta = response_meta or {}
         req_id = self.active_refinement_id
+        if meta.get("request_id") is not None and req_id is not None and int(meta["request_id"]) != int(req_id):
+            return False
+        if new_vctp is not None:
+            self.vctp = new_vctp
+
+        ctx = self.active_pinch_context or dict(
+            request_id=req_id,
+            requested_s=float(now),
+            pinch_xy=pose_xy.copy(),
+            pre_route_len_m=None,
+            had_route=False,
+            pre_goal_dist_m=float(np.linalg.norm(self.goal_xy - pose_xy)),
+            pre_map_version=int(self.onboard_map.map_version),
+        )
         self.active_refinement_id = None
+        self.active_pinch_context = None
         self.blocked_s = 0.0
         self.progress_anchor_xy = pose_xy.copy()
         self.progress_anchor_t = now
 
+        newly_freed = self.onboard_map.merge_uav_refinement(
+            new_prior_states, new_ground_z_m, new_planning_cost,
+        )
+        flight_s = float(meta.get("flight_duration_s", 0.0))
+        self.total_refinement_flight_s += flight_s
+        self._record_event(
+            now, "UAV_REFINEMENT_MAP_MERGED",
+            request_id=req_id,
+            map_version=int(self.onboard_map.map_version),
+            newly_freed_cells=int(newly_freed),
+            frames_captured=int(meta.get("frames_captured", 0)),
+            flight_duration_s=flight_s,
+            rover_xy=pose_xy.tolist(),
+        )
+
+        if newly_freed <= 0:
+            rec = dict(
+                request_id=req_id,
+                map_version=int(self.onboard_map.map_version),
+                completed_s=round(float(now), 3),
+                pinch_xy_m=[round(float(ctx["pinch_xy"][0]), 3), round(float(ctx["pinch_xy"][1]), 3)],
+                pre_route_len_m=round(ctx["pre_route_len_m"], 3) if ctx["pre_route_len_m"] is not None else None,
+                post_route_len_m=None,
+                newly_freed_cells=0,
+                route_verified=False,
+                pinch_cleared=False,
+                unlocked=False,
+                outcome="NO_NEW_FREE_CELLS",
+                detail="UAV_REFINEMENT_NO_NEW_FREE_CELLS",
+                frames_captured=int(meta.get("frames_captured", 0)),
+                flight_duration_s=flight_s,
+                patches=meta.get("patches", []),
+                newly_freed_xy_m=meta.get("newly_freed_xy_m", []),
+            )
+            self.refinement_history.append(rec)
+            self.state = "STOPPING_SAFE"
+            self.pending_stop_reason = "UAV_REFINEMENT_NO_NEW_FREE_CELLS"
+            self._record_event(
+                now, "UAV_REFINEMENT_NO_SAFE_DETOUR",
+                request_id=req_id, newly_freed_cells=0, reason="UAV_REFINEMENT_NO_NEW_FREE_CELLS",
+            )
+            return False
+
         ok, detail = self._attempt_replan(now, pose_xy, local_obstacles_enu, f"UAV_REFINEMENT_{req_id}")
+        replan_meta = self.onboard_map.last_replan_audit or {}
+        post_len = self._remaining_route_length() if ok else None
+        uses_new = bool(replan_meta.get("uses_newly_freed", False))
+        pre_len = ctx.get("pre_route_len_m")
+        len_gain = (float(pre_len) - float(post_len)) if (ok and pre_len is not None and post_len is not None) else 0.0
+        effective_gain = (not ctx.get("had_route", False)) or uses_new or (len_gain >= 1.5)
+        route_verified = bool(ok and replan_meta.get("vctp_all_passed", True) and effective_gain)
+
+        if route_verified:
+            outcome = "ROUTE_VERIFIED"
+        elif ok and not effective_gain:
+            outcome = "NO_EFFECTIVE_GAIN"
+        elif detail.startswith("REPLAN_VCTP_REJECTED"):
+            outcome = "VCTP_REJECTED"
+        else:
+            outcome = "NO_ROUTE"
+
         rec = dict(
             request_id=req_id,
+            map_version=int(self.onboard_map.map_version),
             completed_s=round(float(now), 3),
+            pinch_xy_m=[round(float(ctx["pinch_xy"][0]), 3), round(float(ctx["pinch_xy"][1]), 3)],
+            pre_route_len_m=round(float(pre_len), 3) if pre_len is not None else None,
+            post_route_len_m=round(float(post_len), 3) if post_len is not None else None,
+            uses_newly_freed=uses_new,
             newly_freed_cells=int(newly_freed),
-            unlocked=bool(ok),
+            vctp_audited=bool(replan_meta.get("vctp_audited", False)),
+            vctp_all_passed=bool(replan_meta.get("vctp_all_passed", False)),
+            replan_elapsed_ms=replan_meta.get("elapsed_ms"),
+            route_verified=route_verified,
+            pinch_cleared=False,
+            pinch_cleared_at_s=None,
+            unlocked=route_verified,
+            outcome=outcome,
             detail=detail,
-            frames_captured=int((response_meta or {}).get("frames_captured", 0)),
-            flight_duration_s=float((response_meta or {}).get("flight_duration_s", 0.0)),
-            patches=(response_meta or {}).get("patches", []),
-            newly_freed_xy_m=(response_meta or {}).get("newly_freed_xy_m", []),
+            frames_captured=int(meta.get("frames_captured", 0)),
+            flight_duration_s=flight_s,
+            patches=meta.get("patches", []),
+            newly_freed_xy_m=meta.get("newly_freed_xy_m", []),
         )
+        hist_idx = len(self.refinement_history)
         self.refinement_history.append(rec)
 
-        if ok:
+        if route_verified:
+            self.route_verified_count += 1
             self.state = "TRACKING"
+            self.active_pinch_gate = self._build_directed_pinch_gate(
+                req_id, hist_idx, ctx["pinch_xy"], self.route_xy, ctx["pre_goal_dist_m"],
+            )
+            if self.active_pinch_gate is not None:
+                rec["gate_xy_m"] = [round(float(x), 3) for x in self.active_pinch_gate["gate_xy"]]
+                rec["gate_arc_m"] = self.active_pinch_gate["gate_arc_m"]
             self._record_event(
-                now, "UAV_REFINEMENT_UNLOCKED",
+                now, "UAV_REFINEMENT_ROUTE_VERIFIED",
                 request_id=req_id,
+                map_version=int(self.onboard_map.map_version),
                 newly_freed_cells=int(newly_freed),
+                uses_newly_freed=uses_new,
+                post_route_len_m=rec["post_route_len_m"],
+                gate_xy_m=rec.get("gate_xy_m"),
                 frames_captured=rec["frames_captured"],
-                flight_duration_s=rec["flight_duration_s"],
+                flight_duration_s=flight_s,
                 detail=detail,
             )
             return True
 
-        # If first refinement freed cells along part of a longer corridor and budget remains, allow 1 follow-up.
-        if newly_freed > 0 and self._try_request_uav_refinement(
-            now, pose_xy, f"UAV_REFINEMENT_{req_id}_FOLLOWUP", conservative_len=None,
-        ):
+        # Route was either VCTP-rejected, failed to connect, or had no effective gain over the pinched route.
+        event_kind = (
+            "UAV_REFINEMENT_NO_EFFECTIVE_GAIN" if outcome == "NO_EFFECTIVE_GAIN"
+            else ("UAV_REFINEMENT_VCTP_REJECTED" if outcome == "VCTP_REJECTED"
+                  else "UAV_REFINEMENT_NO_SAFE_DETOUR")
+        )
+        self._record_event(
+            now, event_kind,
+            request_id=req_id,
+            map_version=int(self.onboard_map.map_version),
+            newly_freed_cells=int(newly_freed),
+            uses_newly_freed=uses_new,
+            reason=detail,
+        )
+        # Allow at most 1 follow-up if cells were freed along a longer corridor and budget remains.
+        if (newly_freed > 0 and outcome != "VCTP_REJECTED"
+                and self._try_request_uav_refinement(
+                    now, pose_xy, f"UAV_REFINEMENT_{req_id}_FOLLOWUP",
+                    conservative_len=None, allow_followup_same_pinch=True,
+                )):
             return False
 
         self.state = "STOPPING_SAFE"
-        self.pending_stop_reason = f"UAV_REFINEMENT_NO_SAFE_DETOUR: {detail}"
-        self._record_event(
-            now, "UAV_REFINEMENT_NO_SAFE_DETOUR",
-            request_id=req_id,
-            newly_freed_cells=int(newly_freed),
-            reason=detail,
-        )
+        self.pending_stop_reason = f"UAV_REFINEMENT_{outcome}: {detail}"
         return False
 
     def _record_event(self, now, kind, **details):
@@ -1192,7 +1614,10 @@ class RouteNavigationController:
 
     def _attempt_replan(self, now, pose_xy, local_obstacles_enu, trigger_reason):
         self.last_replan_t = now
-        new_route, replan_reason = self.onboard_map.replan(pose_xy, self.goal_xy, local_obstacles_enu)
+        new_route, replan_reason, meta = self.onboard_map.replan_with_audit(
+            pose_xy, self.goal_xy, local_obstacles_enu,
+            vctp=self.vctp, start_yaw=self._current_yaw,
+        )
         if new_route is not None:
             self.route_xy = np.asarray(new_route, dtype=float)
             self.route_history.append(self.route_xy.tolist())
@@ -1200,13 +1625,24 @@ class RouteNavigationController:
             self.blocked_s = 0.0
             self.report.replan_count += 1
             length_m = float(np.linalg.norm(np.diff(self.route_xy, axis=0), axis=1).sum()) if len(self.route_xy) > 1 else 0.0
-            self._record_event(now, "REPLAN_SUCCESS", trigger=trigger_reason,
-                               detail=replan_reason, new_length_m=round(length_m, 3),
-                               waypoints=len(self.route_xy), rover_xy=pose_xy.tolist())
+            self._record_event(
+                now, "REPLAN_SUCCESS", trigger=trigger_reason,
+                detail=replan_reason, new_length_m=round(length_m, 3),
+                waypoints=len(self.route_xy),
+                vctp_audited=meta.get("vctp_audited", False),
+                vctp_retries=meta.get("retries", 0),
+                replan_elapsed_ms=meta.get("elapsed_ms"),
+                rover_xy=pose_xy.tolist(),
+            )
             return True, replan_reason
 
-        self._record_event(now, "REPLAN_FAILED", trigger=trigger_reason,
-                           reason=replan_reason, rover_xy=pose_xy.tolist())
+        self._record_event(
+            now, "REPLAN_FAILED", trigger=trigger_reason,
+            reason=replan_reason,
+            vctp_audited=meta.get("vctp_audited", False),
+            replan_elapsed_ms=meta.get("elapsed_ms"),
+            rover_xy=pose_xy.tolist(),
+        )
         return False, replan_reason
 
     def step(self, now, dt, pose_xyz, rpy, speed_mps, yaw_rate_rad_s,
@@ -1214,6 +1650,7 @@ class RouteNavigationController:
         """Run one navigation control tick. Returns (v_cmd, w_cmd, debug_dict)."""
         pose_xy = np.asarray(pose_xyz[:2], dtype=float)
         roll, pitch, yaw = map(float, rpy)
+        self._current_yaw = yaw
         dist_to_goal = float(np.linalg.norm(self.goal_xy - pose_xy))
 
         if len(lidar_body_xy):
@@ -1265,12 +1702,39 @@ class RouteNavigationController:
             self.prev_cmd = (0.0, 0.0)
             self.progress_anchor_xy = pose_xy.copy()
             self.progress_anchor_t = now
+            self.total_refinement_wait_s += dt
+            ctx = self.active_pinch_context or {}
+            waited_s = float(now) - float(ctx.get("requested_s", now))
+            if waited_s >= self.per_refinement_wait_cap_s:
+                req_id = self.active_refinement_id
+                self.active_refinement_id = None
+                self.active_pinch_context = None
+                reason = f"UAV_REFINEMENT_WAIT_TIMEOUT(req={req_id}, waited={waited_s:.1f}s)"
+                self.refinement_history.append(dict(
+                    request_id=req_id,
+                    map_version=int(self.onboard_map.map_version),
+                    completed_s=round(float(now), 3),
+                    newly_freed_cells=0,
+                    route_verified=False,
+                    pinch_cleared=False,
+                    unlocked=False,
+                    outcome="WAIT_TIMEOUT",
+                    detail=reason,
+                ))
+                self.state = "STOPPING_SAFE"
+                self.pending_stop_reason = reason
+                self._record_event(now, "UAV_REFINEMENT_WAIT_TIMEOUT", request_id=req_id, waited_s=round(waited_s, 2))
+                return 0.0, 0.0, dict(
+                    state=self.state, status=self.report.status, reason=reason,
+                    dist_to_goal_m=dist_to_goal, stationary_s=self.stationary_s,
+                )
             return 0.0, 0.0, dict(
                 state=self.state,
                 status=self.report.status,
                 dist_to_goal_m=dist_to_goal,
                 stationary_s=self.stationary_s,
                 active_refinement_id=self.active_refinement_id,
+                refinement_waited_s=round(waited_s, 2),
             )
 
         if self.state == "STOPPING_SAFE":
@@ -1290,6 +1754,7 @@ class RouteNavigationController:
                 self.state = "SETTLING_AT_GOAL"
                 self.prev_cmd = (0.0, 0.0)
                 if self.stationary_s >= self.settle_time_s:
+                    self._update_pinch_gate(now, pose_xy, dist_to_goal, arrived=True)
                     self.state = "ARRIVED"
                     self.report.status = "ARRIVED"
                     self._record_event(now, "ARRIVED_SETTLED", rover_xy=pose_xy.tolist(),
@@ -1299,6 +1764,8 @@ class RouteNavigationController:
                                       dist_to_goal_m=dist_to_goal, stationary_s=self.stationary_s)
             else:
                 self.state = "TRACKING"
+
+        self._update_pinch_gate(now, pose_xy, dist_to_goal, arrived=False)
 
         needs_replan, invalid_reason = self.onboard_map.route_needs_replan(
             self.route_xy, self.waypoint_idx, pose_xy, obs_enu)

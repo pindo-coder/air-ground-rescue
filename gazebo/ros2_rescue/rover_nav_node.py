@@ -342,6 +342,7 @@ class RoverMissionCore:
             local_planner=self.experiment,
             settle_time_s=0.4,
             goal_tolerance_m=0.28,
+            vctp=self.vctp,
         )
         _write_json_atomic(
             self.folder / "route.json",
