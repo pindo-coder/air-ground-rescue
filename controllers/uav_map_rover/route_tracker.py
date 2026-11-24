@@ -1319,7 +1319,7 @@ class RouteNavigationController:
         t_norm = float(np.linalg.norm(t_vec))
         tangent = (t_vec / t_norm) if t_norm > 1e-6 else np.array([1.0, 0.0])
         rem_after_gate = max(0.0, total_len - float(cum_s[gate_idx]))
-        req_sustained = min(1.0, max(0.35, 0.50 * rem_after_gate))
+        req_sustained = min(1.0, max(min(0.35, 0.80 * rem_after_gate), 0.50 * rem_after_gate))
         pinch_arr = np.asarray(pinch_xy[:2], dtype=float).copy()
         init_signed = float(np.dot(pinch_arr - pts[gate_idx], tangent))
         init_arc, _ = self._project_onto_polyline(pinch_arr, pts, cum_s)
@@ -1389,7 +1389,7 @@ class RouteNavigationController:
         prev_arc = gate.get("prev_arc_m", 0.0)
 
         # If already crossed, check immediately whether rover retreated back to the upstream side.
-        if gate["crossed_gate"] and not arrived:
+        if gate["crossed_gate"]:
             retreated = (
                 (same_route_gen and cross_track <= 1.50 and arc_s < gate_arc - 0.02)
                 or (signed_along < 0.0 and (not same_route_gen or cross_track > 1.50 or arc_s < gate_arc))
@@ -1420,7 +1420,7 @@ class RouteNavigationController:
                 and arc_s >= gate_arc
                 and dist_from_pinch >= 0.50
             )
-            if crossed_by_plane or crossed_by_route or arrived:
+            if crossed_by_plane or crossed_by_route:
                 gate["crossed_gate"] = True
                 gate["crossed_s"] = float(now)
                 gate["crossed_xy"] = pose_xy.copy()
@@ -1429,9 +1429,7 @@ class RouteNavigationController:
                 gate["sustained_m"] = 0.0
 
         if gate["crossed_gate"]:
-            if arrived:
-                forward_progress = max(float(gate.get("sustained_m", 0.0)), float(gate["required_sustained_m"]))
-            elif same_route_gen and cross_track <= 1.50:
+            if same_route_gen and cross_track <= 1.50:
                 ref_arc = gate.get("crossed_arc_m")
                 base_arc = gate_arc if ref_arc is None else max(gate_arc, float(ref_arc))
                 forward_progress = max(0.0, arc_s - base_arc)
@@ -1441,7 +1439,7 @@ class RouteNavigationController:
                 forward_progress = 0.0
             gate["sustained_m"] = forward_progress
 
-            if forward_progress >= float(gate["required_sustained_m"]) or arrived:
+            if forward_progress >= float(gate["required_sustained_m"]):
                 rec = self.refinement_history[gate["history_idx"]]
                 rec["pinch_cleared"] = True
                 rec["pinch_cleared_at_s"] = round(float(now), 3)

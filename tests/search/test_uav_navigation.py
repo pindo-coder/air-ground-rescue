@@ -380,7 +380,26 @@ class UavNavigationTests(unittest.TestCase):
         self.assertEqual(ctrl.pinch_cleared_count, 0)
         self.assertFalse(ctrl.active_pinch_gate["crossed_gate"])
 
-        # 3) Genuine directed forward crossing and >= 0.8 m downstream progress MUST mark PINCH_CLEARED.
+        # 3) Arriving via an unrelated replanned route far away from the gate (y=4..5 while gate is at x=2,y=0)
+        #    must NOT fabricate PINCH_CLEARED even when arrived=True (ARRIVED_SETTLED is independent).
+        ctrl_alt = RouteNavigationController(omap, route, np.array([3.6, 4.5]), dynamic_refinement_enabled=True)
+        ctrl_alt.refinement_history.append(dict(request_id=1, pinch_cleared=False, outcome="ROUTE_VERIFIED"))
+        ctrl_alt.active_pinch_gate = ctrl_alt._build_directed_pinch_gate(
+            req_id=1, history_idx=0, pinch_xy=np.array([0.8, 0.0]),
+            route_xy=np.array([[0.5, 0.0], [2.0, 0.0], [3.6, 0.0]]), pre_goal_dist_m=3.5,
+        )
+        ctrl_alt.active_pinch_gate["gate_xy"] = np.array([2.0, 0.0])
+        ctrl_alt.active_pinch_gate["gate_tangent"] = np.array([1.0, 0.0])
+        ctrl_alt.active_pinch_gate["required_sustained_m"] = 0.8
+        ctrl_alt.route_version += 1  # Switched to another route far from gate
+        for idx_p, pos in enumerate(([0.8, 4.2], [1.8, 4.5], [2.2, 4.8], [3.0, 4.6], [3.6, 4.5])):
+            is_last = idx_p == 4
+            ctrl_alt._update_pinch_gate(20.0 + idx_p * 0.5, np.array(pos), dist_to_goal=0.0 if is_last else 1.5, arrived=is_last)
+        self.assertEqual(ctrl_alt.pinch_cleared_count, 0)
+        self.assertFalse(ctrl_alt.refinement_history[0]["pinch_cleared"])
+        self.assertEqual(ctrl_alt.refinement_history[0]["outcome"], "ROUTE_VERIFIED")
+
+        # 4) Genuine directed forward crossing and >= 0.8 m downstream progress MUST mark PINCH_CLEARED.
         for x_pos in (1.85, 2.05, 2.55, 2.90):
             t += 0.5
             ctrl._update_pinch_gate(t, np.array([x_pos, 2.0]), dist_to_goal=abs(3.6 - x_pos), arrived=False)
