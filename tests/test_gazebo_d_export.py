@@ -69,13 +69,13 @@ class GazeboDExportTest(unittest.TestCase):
             self.assertEqual(gps.get("type"), "navsat")
             self.assertEqual(gps.findtext("topic"), f"/{model}/gps")
 
-        # Live viewing cameras (from Webots main 2721e96)
+        # Live viewing cameras and 3-crate cargo rack visuals (visual-only, zero collision boxes)
         rover_chassis = world.find("./model[@name='rover']/link[@name='chassis']")
-        crate_size = [0.122, 0.076, 0.032]
+        crate_size = [0.122, 0.068, 0.032]
         crate_visuals = [visual for visual in rover_chassis.findall("visual")
                          if list(map(float, visual.findtext("geometry/box/size", "").split())) == crate_size]
         self.assertEqual(sorted(float(visual.findtext("pose").split()[1]) for visual in crate_visuals),
-                         [-0.046, 0.046])
+                         [-0.079, 0.0, 0.079])
         for collision in rover_chassis.findall("collision"):
             self.assertNotEqual(list(map(float, collision.findtext("geometry/box/size", "").split())), crate_size)
         self.assertEqual(rover_chassis.findtext("./sensor[@name='chase_cam']/topic"), "/rover/chase_cam")
