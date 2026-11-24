@@ -373,16 +373,17 @@ class TestUavRescue(unittest.TestCase):
         )
         self.assertTrue(margin_ok["within_margin"])
 
-        # 2) Hard-limit violation without safe re-approach preserves cargo & emits confirmed report only.
-        margin_extreme = evaluate_delivery_distance_margin(
-            [32.10, -14.55], victim["mean_enu_m"], confirm, aerial_cov_enu=victim["covariance_enu"],
+        # 2) Margin violation (including 1.6686 m conservative estimate where true drop can exceed 1.80 m)
+        #    without successful re-approach MUST preserve cargo & emit confirmed report only.
+        margin_unmet = evaluate_delivery_distance_margin(
+            [32.326, -14.7182], victim["mean_enu_m"], confirm, aerial_cov_enu=victim["covariance_enu"],
         )
-        self.assertFalse(margin_extreme["within_hard_limit"])
+        self.assertFalse(margin_unmet["within_margin"])
         vetoed = resolve_confirmation_outcome(
             victim, confirm, cargo_before=2, now_s=410.0,
-            rover_est_xy=[32.10, -14.55], approach_xy=[32.75, -14.75],
+            rover_est_xy=[32.326, -14.7182], approach_xy=[32.75, -14.75],
             confirm_img_rel="rover/victim_01_confirm.jpg",
-            delivery_margin=margin_extreme,
+            delivery_margin=margin_unmet,
         )
         self.assertFalse(vetoed["delivered"])
         self.assertEqual(vetoed["cargo_remaining"], 2)

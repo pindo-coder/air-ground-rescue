@@ -23,7 +23,7 @@ from perception import covariance_intersection
 VICTIM_NO_RUNOVER_RADIUS_M = 0.65
 ROVER_HALF_DIAGONAL_M = 0.254  # hypot(0.150, 0.205) wheel corner envelope
 TURN_SWEEP_CLEARANCE_RADIUS_M = 0.36
-DEFAULT_IDEAL_STANDOFF_M = 1.20
+DEFAULT_IDEAL_STANDOFF_M = 1.32
 DEFAULT_SWEEP_ANGLES_DEG = (22.0, -22.0)
 DELIVERY_TOLERANCE_M = 1.80
 DEFAULT_DELIVERY_MARGIN_M = 0.30
@@ -120,84 +120,43 @@ def select_victim_approach_point(grid, states, planning_cost, start_xy, victim_x
     )
     usable = center_mask(grid, planning_states, rover_radius_m)
 
-    # Search confirmed usable cells in a ring around the detected victim, with exact-clearance
-    # sub-cell radial projection toward ideal_standoff_m to remove 0.5 m grid quantization drift.
+    # Search confirmed usable cells in a ring around the detected victim.
     r0, c0 = grid.cell(victim_xy)
     pad = max(2, math.ceil((max_standoff_m + 0.5) / grid.resolution))
     d_start_to_victim = float(np.linalg.norm(victim_xy - start_xy))
-    non_free_rc = np.argwhere(planning_states != FREE)
-
-    def _point_has_exact_clearance(pxy, cell_rc):
-        # Verify point remains inside a confirmed usable coarse cell and keeps full rover_radius_m
-        # distance to every non-FREE cell box in its local neighborhood.
-        pc = grid.cell(pxy)
-        if not grid.contains(pc) or not usable[pc]:
-            return False
-        half = 0.5 * grid.resolution
-        for dr_n in range(-2, 3):
-            for dc_n in range(-2, 3):
-                nb = (cell_rc[0] + dr_n, cell_rc[1] + dc_n)
-                if not grid.contains(nb) or planning_states[nb] != FREE:
-                    nb_center = grid.center(nb)
-                    dx = max(0.0, abs(float(pxy[0] - nb_center[0])) - half)
-                    dy = max(0.0, abs(float(pxy[1] - nb_center[1])) - half)
-                    if math.hypot(dx, dy) < rover_radius_m - 1e-6:
-                        return False
-        return True
-
     candidates = []
     for dr in range(-pad, pad + 1):
         for dc in range(-pad, pad + 1):
             cell = (r0 + dr, c0 + dc)
             if not grid.contains(cell) or not usable[cell]:
                 continue
-            center_xy = grid.center(cell)
-            pts_to_score = [center_xy]
-            vec = center_xy - victim_xy
-            dist_c = float(np.linalg.norm(vec))
-            if dist_c > 1e-6 and abs(dist_c - ideal_standoff_m) > 0.05:
-                target_pt = victim_xy + (vec / dist_c) * ideal_standoff_m
-                shift = target_pt - center_xy
-                max_shift = 0.38 * grid.resolution
-                snorm = float(np.linalg.norm(shift))
-                if snorm > max_shift:
-                    shift = shift * (max_shift / snorm)
-                refined_xy = center_xy + shift
-                if _point_has_exact_clearance(refined_xy, cell):
-                    pts_to_score.append(refined_xy)
-
+            xy = grid.center(cell)
+            standoff = float(np.linalg.norm(xy - victim_xy))
+            if not (min_standoff_m <= standoff <= max_standoff_m):
+                continue
+            approach_yaw = math.atan2(victim_xy[1] - xy[1], victim_xy[0] - xy[0])
+            vctp_ok = True
+            vctp_cost = 1.0
+            if vctp is not None:
+                vr = vctp.check_pose(xy[0], xy[1], approach_yaw)
+                vctp_ok = vr.status == "PASS"
+                vctp_cost = vr.cost if vctp_ok else 99.0
             t_cost = (float(planning_cost[cell])
                       if planning_cost is not None and np.isfinite(planning_cost[cell]) else 1.0)
-            for xy in pts_to_score:
-                standoff = float(np.linalg.norm(xy - victim_xy))
-                if not (min_standoff_m <= standoff <= max_standoff_m):
-                    continue
-                if any(float(np.linalg.norm(xy - np.asarray(v[:2], dtype=float))) < min_standoff_m
-                       for v in all_victims):
-                    continue
-                approach_yaw = math.atan2(victim_xy[1] - xy[1], victim_xy[0] - xy[0])
-                vctp_ok = True
-                vctp_cost = 1.0
-                if vctp is not None:
-                    vr = vctp.check_pose(xy[0], xy[1], approach_yaw)
-                    vctp_ok = vr.status == "PASS"
-                    vctp_cost = vr.cost if vctp_ok else 99.0
-                # Prefer near-side approach points outside the victim's body footprint (>= 1.05 m)
-                # while keeping generous delivery margin below 1.80 m (penalize > 1.28 m).
-                d_start_to_cand = float(np.linalg.norm(xy - start_xy))
-                far_side_pen = 0.75 * max(0.0, d_start_to_cand - d_start_to_victim + 0.25)
-                close_pen = 10.0 * max(0.0, 1.05 - standoff)
-                margin_pen = 3.5 * max(0.0, standoff - 1.28)
-                score = (
-                    (0.0 if vctp_ok else 50.0)
-                    + 1.6 * abs(standoff - ideal_standoff_m)
-                    + close_pen
-                    + margin_pen
-                    + far_side_pen
-                    + 0.35 * t_cost
-                    + 0.25 * min(vctp_cost, 10.0)
-                )
-                candidates.append((score, standoff, approach_yaw, xy, vctp_ok))
+            # Prefer near-side approach points outside the victim's body footprint (>= 1.08 m)
+            # so the rover never drives past or grazes a supine victim to reach their far side.
+            d_start_to_cand = float(np.linalg.norm(xy - start_xy))
+            far_side_pen = 0.75 * max(0.0, d_start_to_cand - d_start_to_victim + 0.25)
+            close_pen = 10.0 * max(0.0, 1.08 - standoff)
+            score = (
+                (0.0 if vctp_ok else 50.0)
+                + 1.4 * abs(standoff - ideal_standoff_m)
+                + close_pen
+                + far_side_pen
+                + 0.35 * t_cost
+                + 0.25 * min(vctp_cost, 10.0)
+            )
+            candidates.append((score, standoff, approach_yaw, xy, vctp_ok))
 
     candidates.sort(key=lambda item: item[0])
     if not candidates:
@@ -549,18 +508,26 @@ def plan_closer_delivery_reapproach(onboard_map, pose_xy, yaw, aerial_xy, fused_
 
     usable = onboard_map.usable_mask
     fgrid = onboard_map.fine_grid
+    # Enforce coarse prior clearance so re-approach never moves into a coarse UNKNOWN/BLOCKED
+    # boundary cell that would trap subsequent legs' global IGHA* departure.
+    prior_coarse_usable = center_mask(onboard_map.grid, onboard_map.prior_states, onboard_map.rover_radius_m)
+
     r0, c0 = fgrid.cell(target_ref)
     pad = max(2, math.ceil((max_standoff_m + 0.45) / fgrid.resolution))
     other_victims = [np.asarray(v[:2], dtype=float) for v in (exclude_victims_xy or [])]
 
     candidates = []
-    # Sample every 2 fine cells (0.25 m) around the confirmed victim to balance precision & speed.
+    # Sample every 2 fine cells (0.25 m) around the confirmed victim, staying strictly inside
+    # coarse prior-usable cells and full 0.125 m onboard obstacle clearance.
     for dr in range(-pad, pad + 1, 2):
         for dc in range(-pad, pad + 1, 2):
             fc = (r0 + dr, c0 + dc)
             if not fgrid.contains(fc) or not usable[fc]:
                 continue
             cxy = fgrid.center(fc)
+            ccell = onboard_map.grid.cell(cxy)
+            if not onboard_map.grid.contains(ccell) or not prior_coarse_usable[ccell]:
+                continue
             d_a = float(np.linalg.norm(cxy - aerial))
             d_f = float(np.linalg.norm(cxy - fused))
             if d_a < min_standoff_m or d_f < min_standoff_m:
@@ -594,7 +561,7 @@ def plan_closer_delivery_reapproach(onboard_map, pose_xy, yaw, aerial_xy, fused_
         route, status, meta = onboard_map.replan_with_audit(
             pose, cxy, vctp=vctp, start_yaw=yaw, max_vctp_retries=3,
         )
-        if route is not None and meta.get("vctp_all_passed", False):
+        if route is not None and meta.get("vctp_all_passed", False) and meta.get("full_hard_verified", True):
             return dict(
                 approach_xy_m=[round(float(cxy[0]), 4), round(float(cxy[1]), 4)],
                 approach_yaw_rad=round(face_yaw, 4),
@@ -621,7 +588,7 @@ def resolve_confirmation_outcome(victim, best_confirm, cargo_before, now_s,
     cargo_before = max(0, int(cargo_before))
     attempt_logs = list(attempt_logs or [])
 
-    margin_blocked = bool(delivery_margin is not None and not delivery_margin.get("within_hard_limit", True))
+    margin_blocked = bool(delivery_margin is not None and not delivery_margin.get("within_margin", True))
     if best_confirm and best_confirm.get("confirmed") and cargo_before > 0 and not margin_blocked:
         confirm_token = f"confirm_v{vid}_{round(float(now_s), 2)}"
         new_cargo = cargo_before - 1

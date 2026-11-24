@@ -706,7 +706,7 @@ def run_rescue_mission(robot, folder, settings, grid, states, layers, map_file, 
                     goal_xy=chosen["approach_xy_m"],
                     local_planner=experiment,
                     settle_time_s=0.4,  # We perform full face-victim + 2.2 s settle right after arrival.
-                    goal_tolerance_m=0.20,
+                    goal_tolerance_m=0.28,
                     victim_ignore_xy=victim["mean_enu_m"],
                     victim_ignore_radius_m=0.80,
                     vctp=vctp,
