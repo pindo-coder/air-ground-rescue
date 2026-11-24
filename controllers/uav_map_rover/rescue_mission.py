@@ -362,10 +362,27 @@ def confirm_victim_onboard(detector, bgr, depth, pose_xy, yaw, roll, pitch,
     pose_2d = np.array([float(pose_xy_arr[0]), float(pose_xy_arr[1]), float(yaw)], dtype=float)
     pose_cov = np.diag([0.06 ** 2, 0.06 ** 2, 0.02 ** 2])
     all_dets = list(detector.localize(bgr, depth, pose_2d, pose_cov, (float(roll), float(pitch))))
-    det_diag = getattr(detector, "last_localize_diagnostics", None)
+    raw_diag = getattr(detector, "last_localize_diagnostics", None)
+    det_diag = dict(raw_diag) if isinstance(raw_diag, dict) else None
+    if det_diag is not None:
+        det_diag["candidate_assoc_dists_m"] = [
+            dict(
+                bbox=[int(v) for v in d["bbox"]],
+                score=round(float(d["score"]), 4),
+                depth_m=round(float(d["depth"]), 3),
+                valid_px=d.get("valid_px"),
+                mad_m=round(float(d["depth_mad_m"]), 3) if d.get("depth_mad_m") is not None else None,
+                assoc_dist_m=round(float(np.linalg.norm(d["mean"] - target)), 3),
+            )
+            for d in all_dets
+        ]
     raw_max_score = round(max((float(d["score"]) for d in all_dets), default=0.0), 4) if all_dets else None
     if raw_max_score is None and isinstance(det_diag, dict):
         raw_max_score = det_diag.get("raw_box_max_score")
+    nearest_raw_dist = (
+        round(min(float(np.linalg.norm(d["mean"] - target)) for d in all_dets), 3)
+        if all_dets else None
+    )
 
     detections = [d for d in all_dets if float(d["score"]) >= float(score_min)]
     if not detections:
@@ -381,6 +398,7 @@ def confirm_victim_onboard(detector, bgr, depth, pose_xy, yaw, roll, pitch,
             reject_reason=reason,
             raw_detections=len(all_dets),
             raw_max_score=raw_max_score,
+            nearest_det_dist_m=nearest_raw_dist,
             diagnostics=det_diag,
         )
 

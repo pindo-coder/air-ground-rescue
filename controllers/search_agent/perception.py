@@ -133,14 +133,28 @@ class PersonDetector:
             valid_px = int(np.count_nonzero(use))
             if valid_px < 5:
                 diag["depth_rejected_sparse"] += 1
-                diag["depth_samples"].append(dict(score=round(float(score), 4), valid_px=valid_px, mad_m=None, reason="SPARSE_DEPTH"))
+                diag["depth_samples"].append(dict(
+                    bbox=[int(x1), int(y1), int(x2), int(y2)],
+                    score=round(float(score), 4),
+                    valid_px=valid_px,
+                    depth_m=None,
+                    mad_m=None,
+                    reason="SPARSE_DEPTH",
+                ))
                 continue
             rows,cols = np.nonzero(use)
             z = float(np.median(depth[use]))
             mad = float(np.median(np.abs(depth[use]-z)))
             if mad > .45:
                 diag["depth_rejected_mad"] += 1
-                diag["depth_samples"].append(dict(score=round(float(score), 4), valid_px=valid_px, depth_m=round(z, 3), mad_m=round(mad, 3), reason="DEPTH_MAD"))
+                diag["depth_samples"].append(dict(
+                    bbox=[int(x1), int(y1), int(x2), int(y2)],
+                    score=round(float(score), 4),
+                    valid_px=valid_px,
+                    depth_m=round(z, 3),
+                    mad_m=round(mad, 3),
+                    reason="DEPTH_MAD",
+                ))
                 continue
             pixel=np.array([float(np.median(cols)),float(np.median(rows)),z])
             local=project_depth(pixel,width,height,*attitude)[0,:2]
@@ -154,7 +168,15 @@ class PersonDetector:
             j = np.array([[1,0,-world_ray[1]],[0,1,world_ray[0]]])
             transform = rotation(pose[2])
             cov = transform @ r @ transform.T+j @ pose_cov @ j.T+np.eye(2)*self.bias_std**2
-            diag["depth_samples"].append(dict(score=round(float(score), 4), valid_px=valid_px, depth_m=round(z, 3), mad_m=round(mad, 3), reason="OK"))
+            diag["depth_samples"].append(dict(
+                bbox=[int(x1), int(y1), int(x2), int(y2)],
+                score=round(float(score), 4),
+                valid_px=valid_px,
+                depth_m=round(z, 3),
+                mad_m=round(mad, 3),
+                mean_xy_m=[round(float(mean[0]), 4), round(float(mean[1]), 4)],
+                reason="OK",
+            ))
             detections.append(dict(mean=mean,cov=cov,score=score,bbox=bbox,depth=z,local_xy=local,valid_px=valid_px,depth_mad_m=mad))
         self.last_localize_diagnostics = diag
         return detections
