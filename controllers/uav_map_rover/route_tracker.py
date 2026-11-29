@@ -978,7 +978,8 @@ class RouteNavigationController:
                  local_planner=None, settle_time_s=1.5, settle_speed_mps=0.03,
                  settle_yaw_rate=0.08, goal_tolerance_m=0.32, lookahead_m=0.80,
                  dynamic_refinement_enabled=False, max_refinement_requests=2,
-                 min_detour_saving_m=15.0, victim_ignore_xy=None, victim_ignore_radius_m=0.95):
+                 min_detour_saving_m=15.0, victim_ignore_xy=None, victim_ignore_radius_m=0.95,
+                 extra_victim_ignore_xy=None):
         self.onboard_map = onboard_map
         self.route_xy = np.asarray(initial_route_xy, dtype=float).copy()
         self.route_history = [self.route_xy.tolist()]
@@ -995,6 +996,7 @@ class RouteNavigationController:
         self.victim_ignore_xy = (None if victim_ignore_xy is None
                                  else np.asarray(victim_ignore_xy[:2], dtype=float))
         self.victim_ignore_radius_m = float(victim_ignore_radius_m)
+        self.extra_victim_ignore_xy = [np.asarray(p[:2], dtype=float) for p in (extra_victim_ignore_xy or [])]
 
         self.waypoint_idx = 0
         self.prev_cmd = (0.0, 0.0)
@@ -1196,12 +1198,14 @@ class RouteNavigationController:
 
         map_lidar_enu = lidar_enu_xy
         map_rgbd_enu = rgbd_enu_xy
-        if self.victim_ignore_xy is not None:
+        ignore_pts = ([] if self.victim_ignore_xy is None else [self.victim_ignore_xy]) + self.extra_victim_ignore_xy
+        if ignore_pts:
             r_ign = self.victim_ignore_radius_m
-            if len(map_lidar_enu):
-                map_lidar_enu = map_lidar_enu[np.linalg.norm(map_lidar_enu - self.victim_ignore_xy, axis=1) > r_ign]
-            if len(map_rgbd_enu):
-                map_rgbd_enu = map_rgbd_enu[np.linalg.norm(map_rgbd_enu - self.victim_ignore_xy, axis=1) > r_ign]
+            for ipt in ignore_pts:
+                if len(map_lidar_enu):
+                    map_lidar_enu = map_lidar_enu[np.linalg.norm(map_lidar_enu - ipt, axis=1) > r_ign]
+                if len(map_rgbd_enu):
+                    map_rgbd_enu = map_rgbd_enu[np.linalg.norm(map_rgbd_enu - ipt, axis=1) > r_ign]
 
         newly_blocked = self.onboard_map.update(pose_xy, map_lidar_enu, map_rgbd_enu)
         if newly_blocked:

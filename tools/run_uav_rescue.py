@@ -61,47 +61,119 @@ def _terrain_slope_deg(terrain, x, y, delta=0.45):
     return math.degrees(math.atan(math.hypot(dx, dy)))
 
 
-def sample_random_victims_d(config, seed, count=3, random_clothing=False, postures=None):
+def _central_reachability_component(terrain, obstacles, bushes, deploy_xy, veg=None):
+    """Offline world-gen connectivity mask (0.25 m) ensuring central placements are physically reachable."""
+    from scipy.ndimage import distance_transform_edt, label
+
+    res = 0.25
+    xs = np.arange(-24.875, 25.0, res)
+    ys = np.arange(-20.875, 21.0, res)
+    xg, yg = np.meshgrid(xs, ys)
+    zg = np.vectorize(lambda x, y: height_at(terrain, float(x), float(y)))(xg, yg)
+    slope = np.degrees(np.arctan(np.hypot(np.gradient(zg, res, axis=1), np.gradient(zg, res, axis=0))))
+    blocked = slope > 18.0
+    for obs in obstacles:
+        ox, oy = obs["xy"]
+        sx, sy, sz = obs["size"]
+        if sz < 0.08:
+            continue
+        yaw = obs.get("yaw", 0.0)
+        cs, sn = math.cos(yaw), math.sin(yaw)
+        dx, dy = xg - ox, yg - oy
+        blocked |= (np.abs(cs * dx + sn * dy) <= 0.5 * sx) & (np.abs(-sn * dx + cs * dy) <= 0.5 * sy)
+    for b in bushes:
+        bx, by = b["xy"]
+        blocked |= np.hypot(xg - bx, yg - by) <= b.get("radius", 0.55)
+    for t in terrain.get("forest", {}).get("trees", []):
+        tx, ty = t["xy"]
+        blocked |= np.hypot(xg - tx, yg - ty) <= max(float(t.get("trunk_radius", 0.28)), 0.35)
+    for ux, uy in (veg or {}).get("understory_screens", []):
+        blocked |= np.hypot(xg - ux, yg - uy) <= 1.25
+    for lx, ly in (veg or {}).get("low_branch_screens", []):
+        blocked |= np.hypot(xg - lx, yg - ly) <= 1.15
+    clear_m = distance_transform_edt(~blocked) * res
+    comp, _ = label(clear_m >= 0.38, structure=np.ones((3, 3)))
+    si = (int((deploy_xy[1] - ys[0]) / res), int((deploy_xy[0] - xs[0]) / res))
+    return xs, ys, res, comp, comp[si]
+
+
+def sample_random_victims_d(config, seed, count=3, random_clothing=False, postures=None, victim_zone="full"):
     """Sample valid, non-overlapping random victim poses inside the survey bounds (offline world-gen only)."""
     terrain = json.loads((ROOT / "evaluation/search/D.json").read_text(encoding="utf-8"))
     base_b = json.loads((ROOT / "evaluation/scenarios/B.json").read_text(encoding="utf-8"))
-    rng = random.Random(int(seed))
+    scene_d_path = ROOT / "config/scenes/D.json"
+    veg = (json.loads(scene_d_path.read_text(encoding="utf-8")).get("vegetation", {})
+           if scene_d_path.is_file() else {})
+    is_central = str(victim_zone) == "central"
+    rng = random.Random((2000 + int(seed)) if is_central else int(seed))
 
     (bx0, by0), (bx1, by1) = config["bounds_enu_m"]
     margin = 2.5 if (bx1 - bx0) <= 25 else 6.0
-    x_lo, x_hi = bx0 + margin, bx1 - margin
-    y_lo, y_hi = by0 + margin, by1 - margin
+    x_lo, x_hi = (-3.4, 3.2) if is_central else (bx0 + margin, bx1 - margin)
+    y_lo, y_hi = (-6.2, 2.3) if is_central else (by0 + margin, by1 - margin)
     deploy_xy = tuple(config["deployment_xy_enu_m"])
 
     trees = terrain.get("forest", {}).get("trees", [])
     bushes = terrain.get("forest", {}).get("bushes", [])
-    obstacles = base_b.get("obstacles", [])
+    screens = veg.get("understory_screens", []) + veg.get("low_branch_screens", [])
+    obstacles = base_b.get("obstacles", []) + (terrain.get("obstacles", []) if is_central else [])
+    reach_info = _central_reachability_component(terrain, obstacles, bushes, deploy_xy, veg=veg) if is_central else None
 
     victims = []
-    min_pair = 4.0 if (bx1 - bx0) <= 25 else 7.5
+    min_pair = 3.6 if is_central else (4.0 if (bx1 - bx0) <= 25 else 7.5)
+    max_slope = 13.5 if is_central else 14.5
+    tree_pad = 2.25 if is_central else 2.6
+    bush_pad = 1.65 if is_central else 1.7
+    obs_pad = 1.4 if is_central else 1.5
     posture_seq = list(postures) if postures else ["supine"] * count
     for idx in range(1, count + 1):
         chosen = None
-        for _ in range(1200):
-            x = rng.uniform(x_lo, x_hi)
-            y = rng.uniform(y_lo, y_hi)
-            if math.hypot(x - deploy_xy[0], y - deploy_xy[1]) < 4.5:
-                continue
-            if any(math.hypot(x - v["xy"][0], y - v["xy"][1]) < min_pair for v in victims):
-                continue
-            if _terrain_slope_deg(terrain, x, y) > 14.5:
-                continue
-            # Avoid clipping into trees, bushes, collapsed houses, or static boulders.
-            if any(math.hypot(x - t["xy"][0], y - t["xy"][1]) < 2.6 for t in trees):
-                continue
-            if any(math.hypot(x - b["xy"][0], y - b["xy"][1]) < 1.7 for b in bushes):
-                continue
-            if any(math.hypot(x - o["xy"][0], y - o["xy"][1]) < (max(o["size"][:2]) * 0.65 + 1.5) for o in obstacles):
-                continue
-            chosen = (round(x, 2), round(y, 2))
-            break
+        bounds_tries = (
+            [(x_lo, x_hi, y_lo, y_hi, 6000), (-3.4, 9.5, -6.2, 5.0, 4000)]
+            if is_central else [(x_lo, x_hi, y_lo, y_hi, 1200)]
+        )
+        for cur_x_lo, cur_x_hi, cur_y_lo, cur_y_hi, iters in bounds_tries:
+            for _ in range(iters):
+                x = rng.uniform(cur_x_lo, cur_x_hi)
+                y = rng.uniform(cur_y_lo, cur_y_hi)
+                if math.hypot(x - deploy_xy[0], y - deploy_xy[1]) < 4.5:
+                    continue
+                if any(math.hypot(x - v["xy"][0], y - v["xy"][1]) < min_pair for v in victims):
+                    continue
+                if _terrain_slope_deg(terrain, x, y) > max_slope:
+                    continue
+                # Avoid clipping into trees, bushes, understory screens, ruins, rocks, or moving-hazard tracks.
+                if any(math.hypot(x - t["xy"][0], y - t["xy"][1]) < tree_pad for t in trees):
+                    continue
+                if any(math.hypot(x - b["xy"][0], y - b["xy"][1]) < bush_pad for b in bushes):
+                    continue
+                if is_central and any(math.hypot(x - sx, y - sy) < 2.15 for sx, sy in screens):
+                    continue
+                if any(math.hypot(x - o["xy"][0], y - o["xy"][1]) < (max(o["size"][:2]) * 0.65 + obs_pad) for o in obstacles):
+                    continue
+                if is_central:
+                    if (0.8 <= x <= 7.2 and -7.2 <= y <= -4.4) or (-2.8 <= x <= 0.8 and 2.3 <= y <= 5.2):
+                        continue
+                    xs_r, ys_r, res_r, comp_r, main_id = reach_info
+                    ic, ir = int(round((x - xs_r[0]) / res_r)), int(round((y - ys_r[0]) / res_r))
+                    ring_ok = False
+                    for dr in range(-6, 7):
+                        for dc in range(-6, 7):
+                            rr_i, cc_i = ir + dr, ic + dc
+                            if 0 <= rr_i < comp_r.shape[0] and 0 <= cc_i < comp_r.shape[1] and comp_r[rr_i, cc_i] == main_id:
+                                if 1.15 <= math.hypot(xs_r[cc_i] - x, ys_r[rr_i] - y) <= 1.48:
+                                    ring_ok = True
+                                    break
+                        if ring_ok:
+                            break
+                    if not ring_ok:
+                        continue
+                chosen = (round(x, 2), round(y, 2))
+                break
+            if chosen is not None:
+                break
         if chosen is None:
-            raise RuntimeError(f"Failed to sample valid random victim #{idx} for seed={seed}")
+            raise RuntimeError(f"Failed to sample valid random victim #{idx} for seed={seed} (zone={victim_zone})")
         color_name, shirt_rgb = rng.choice(RANDOM_SHIRT_COLORS) if random_clothing else ("default_blue", None)
         pants_rgb = rng.choice(RANDOM_PANTS_COLORS) if random_clothing else None
         posture = posture_seq[(idx - 1) % len(posture_seq)]
@@ -561,9 +633,13 @@ def run(profile="full", detector="yolo", planner="igha_vctp",
         local_policy="rule", checkpoint=None,
         obstacle="none", map_from=None, visible=False, realtime=False,
         keep_open=False, record_video=False, video_speed=4.0,
-        dynamic_refinement=False,
+        dynamic_refinement=False, victim_zone="full", central_victims=False,
         port=18578, timeout=480.0):
-    if dynamic_refinement and float(timeout) == 480.0:
+    if central_victims:
+        victim_zone = "central"
+        if victim_seed is None:
+            victim_seed = 5
+    if (dynamic_refinement or central_victims or str(victim_zone) == "central") and float(timeout) == 480.0:
         timeout = 640.0
     if (victim_seed is not None or postures) and map_from is not None:
         raise ValueError("--victim-seed / --postures requires a fresh UAV survey (omit --map-from).")
@@ -579,10 +655,11 @@ def run(profile="full", detector="yolo", planner="igha_vctp",
         config["refinement"]["strategy"] = refinement_strategy
     injected = [] if obstacle == "none" else OBSTACLE_PRESETS[(profile, obstacle)]
     obs_tag = "clear" if obstacle == "none" else obstacle
+    zone_tag = "_central" if str(victim_zone) == "central" else ""
     rand_tag = f"_randv{victim_seed}" if victim_seed is not None else ""
     wx_tag = f"_{weather}" if weather and weather != "clear" else ""
 
-    run_id = f"uav_rescue_D_{profile}_{detector}_{planner}_{obs_tag}{rand_tag}{wx_tag}_{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}"
+    run_id = f"uav_rescue_D_{profile}_{detector}_{planner}_{obs_tag}{zone_tag}{rand_tag}{wx_tag}_{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}"
     folder = ROOT / "runs" / run_id
     folder.mkdir(parents=True)
     (folder / "map_config.json").write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -625,7 +702,7 @@ def run(profile="full", detector="yolo", planner="igha_vctp",
             v_count = len(postures) if postures else (2 if profile == "local" else 3)
             randomized_victims, terrain = sample_random_victims_d(
                 config, seed=victim_seed, count=v_count,
-                random_clothing=random_clothing, postures=postures,
+                random_clothing=random_clothing, postures=postures, victim_zone=victim_zone,
             )
         else:
             # Replace the 3 default Scene D victim poses in-place with specified postures!
@@ -782,6 +859,10 @@ def main():
                         help="Randomize victim positions in Scene D using a fresh seed (requires fresh UAV flight).")
     parser.add_argument("--victim-seed", type=int, default=None,
                         help="Explicit integer seed for randomized victim spawning in Scene D.")
+    parser.add_argument("--victim-zone", choices=("full", "central"), default="full",
+                        help="Victim placement region in Scene D: full bounds or central hazardous zone.")
+    parser.add_argument("--central-victims", action="store_true",
+                        help="Place all casualties deep inside the central hazardous zone (gully/ruins/forest core); defaults --victim-seed to 5.")
     parser.add_argument("--random-clothing", action="store_true",
                         help="Also randomize victim shirt & pants colors when spawning random victims.")
     parser.add_argument("--postures", nargs="+", choices=ALL_POSTURES, default=None,
@@ -829,6 +910,8 @@ def main():
         record_video=args.record_video,
         video_speed=args.video_speed,
         dynamic_refinement=args.dynamic_refinement,
+        victim_zone=args.victim_zone,
+        central_victims=args.central_victims,
         port=args.port,
         timeout=args.timeout,
     )

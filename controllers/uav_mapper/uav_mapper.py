@@ -15,6 +15,7 @@ from survey_map import (
     binned_surfaces,
     classify,
     compose_fine_ground,
+    fill_fine_free_pinholes,
     load_prior,
     sampled_pixels,
     save_prior,
@@ -56,8 +57,7 @@ def _merge_fine_ground_incremental(grid, existing_fine_z, new_fine_views, states
     merged = existing_fine_z.astype(np.float32).copy()
     fill = (~np.isfinite(merged)) & np.isfinite(fresh) & coarse_free
     merged[fill] = fresh[fill]
-    merged[~coarse_free] = np.nan
-    return merged
+    return fill_fine_free_pinholes(grid, merged, coarse_ground_z, states, subdiv=subdiv)
 
 
 def _run_dynamic_standby(

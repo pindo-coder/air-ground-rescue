@@ -17,7 +17,7 @@ import math
 import numpy as np
 from PIL import Image
 
-from survey_map import FREE, Grid
+from survey_map import FREE, Grid, fill_fine_free_pinholes
 
 
 # ResearchRover.proto four-wheel geometry (metres in body frame: +X forward, +Y left).
@@ -88,7 +88,9 @@ class FineTerrainSurface:
 
             if "fine_ground_z_m" in data:
                 fine_z = data["fine_ground_z_m"].astype(float)
-                fine_res = float(data["fine_resolution_m"]) if "fine_resolution_m" in data else res / (fine_z.shape[0] / states.shape[0])
+                subdiv = max(1, fine_z.shape[0] // states.shape[0])
+                fine_res = float(data["fine_resolution_m"]) if "fine_resolution_m" in data else res / subdiv
+                fine_z = fill_fine_free_pinholes(coarse_grid, fine_z, coarse_z, states, subdiv=subdiv).astype(float)
                 fine_grid = Grid(origin, fine_res, fine_z.shape)
                 return cls(fine_grid, fine_z, coarse_grid, states, source="uav_map_fine")
 

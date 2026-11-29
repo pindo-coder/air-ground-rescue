@@ -88,6 +88,45 @@ def binned_fine_surface(grid, points, subdiv=4, min_points=2):
     return surface
 
 
+def fill_fine_free_pinholes(grid, fine_z, coarse_ground_z, states, subdiv=4):
+    """Fill NaN scanline pinholes strictly inside confirmed FREE coarse cells."""
+    out = np.asarray(fine_z, dtype=np.float32).copy()
+    coarse_free = np.repeat(np.repeat(states == FREE, subdiv, axis=0), subdiv, axis=1)
+    coarse_z_up = np.repeat(np.repeat(coarse_ground_z, subdiv, axis=0), subdiv, axis=1)
+    out[~coarse_free] = np.nan
+    pinholes = coarse_free & (~np.isfinite(out)) & np.isfinite(coarse_z_up)
+    if not np.any(pinholes):
+        return out
+
+    rr, cc = np.nonzero(pinholes)
+    fine_res = grid.resolution / float(subdiv)
+    c_f = (cc + 0.5) / float(subdiv) - 0.5
+    r_f = (rr + 0.5) / float(subdiv) - 0.5
+    r0 = np.floor(r_f).astype(int)
+    c0 = np.floor(c_f).astype(int)
+    rows_n, cols_n = grid.shape
+    in_b = (r0 >= 0) & (r0 + 1 < rows_n) & (c0 >= 0) & (c0 + 1 < cols_n)
+    interp = coarse_z_up[rr, cc].astype(np.float32)
+    if np.any(in_b):
+        ri, ci = r0[in_b], c0[in_b]
+        z00 = coarse_ground_z[ri, ci]
+        z01 = coarse_ground_z[ri, ci + 1]
+        z10 = coarse_ground_z[ri + 1, ci]
+        z11 = coarse_ground_z[ri + 1, ci + 1]
+        ok = np.isfinite(z00) & np.isfinite(z01) & np.isfinite(z10) & np.isfinite(z11)
+        idx = np.flatnonzero(in_b)[ok]
+        if idx.size:
+            a = c_f[idx] - ci[ok]
+            b = r_f[idx] - ri[ok]
+            interp[idx] = (
+                (1.0 - b) * ((1.0 - a) * z00[ok] + a * z01[ok])
+                + b * ((1.0 - a) * z10[ok] + a * z11[ok])
+            ).astype(np.float32)
+    out[rr, cc] = interp
+    out[~coarse_free] = np.nan
+    return out
+
+
 def compose_fine_ground(grid, fine_views, states, coarse_ground_z, subdiv=4, max_offset_m=0.45):
     """Fuse multi-view fine surfaces on confirmed FREE cells; keep UNKNOWN/BLOCKED as NaN."""
     fine_shape = (grid.shape[0] * subdiv, grid.shape[1] * subdiv)
@@ -101,8 +140,7 @@ def compose_fine_ground(grid, fine_views, states, coarse_ground_z, subdiv=4, max
     in_band &= np.abs(stack - coarse_z_up[None, :, :]) <= max_offset_m
     masked = np.ma.array(stack, mask=~in_band)
     fine_z = np.ma.median(masked, axis=0).filled(np.nan).astype(np.float32)
-    fine_z[~coarse_free] = np.nan
-    return fine_z
+    return fill_fine_free_pinholes(grid, fine_z, coarse_ground_z, states, subdiv=subdiv)
 
 
 def connected_ground(grid, surface, stable, seed_xy, max_slope_deg=17.0):
