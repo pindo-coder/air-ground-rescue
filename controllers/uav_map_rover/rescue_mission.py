@@ -282,10 +282,12 @@ def select_victim_approach_point(grid, states, planning_cost, start_xy, victim_x
 
     deferred_igha = None
     has_clean_alternative = any(item[7] >= 1.35 for item in astar_candidates)
-    for _, standoff, approach_yaw, axy, _, astar_path, astar_len, min_mid_d in astar_candidates:
+    exhausted_count = 0
+    for _, standoff, approach_yaw, axy, _, astar_path, astar_len, min_mid_d in astar_candidates[:4]:
         igha = plan_igha_star(
             grid, planning_states, vctp, start_xy, axy, rover_radius_m,
             start_yaw=start_yaw, goal_yaw=None, goal_tol_m=0.45,
+            max_expansions=5000,
             extra_fine_blocked=eff_fine_blocked,
         )
         if igha["status"] == "PLANNED":
@@ -311,6 +313,10 @@ def select_victim_approach_point(grid, states, planning_cost, start_xy, victim_x
                 continue
             return plan_doc
         last_reason = igha.get("reason", "IGHA_NO_ROUTE")
+        if (igha.get("stats") or {}).get("expanded_nodes", 0) >= 4900:
+            exhausted_count += 1
+            if exhausted_count >= 2:
+                break
 
     if deferred_igha is not None:
         return deferred_igha
@@ -369,17 +375,25 @@ def plan_next_victim(grid, states, planning_cost, rover_xy, rover_yaw,
                    else [v["mean_enu_m"] for v in remaining_victims])
     excl_map = excluded_approaches_by_vid or {}
     plans = []
-    for victim in remaining_victims:
-        res = select_victim_approach_point(
-            grid, states, planning_cost, rover_xy, victim["mean_enu_m"],
-            rover_radius_m, vctp=vctp, planner_mode=planner_mode, start_yaw=rover_yaw,
-            ideal_standoff_m=ideal_standoff_m, exclude_victims_xy=all_exclude,
-            extra_fine_blocked=extra_fine_blocked,
-            excluded_approaches=excl_map.get(victim["id"]),
-        )
-        res["victim_candidate"] = victim
-        res["priority_tier"] = _candidate_priority_tier(victim)
-        plans.append(res)
+    # Plan high-confidence Tier-0 candidates first; only plan marginal Tier-1 clues if no Tier-0 victim is reachable.
+    tier0 = [v for v in remaining_victims if _candidate_priority_tier(v) == 0]
+    tier1 = [v for v in remaining_victims if _candidate_priority_tier(v) != 0]
+    for group in (tier0, tier1):
+        if not group:
+            continue
+        for victim in group:
+            res = select_victim_approach_point(
+                grid, states, planning_cost, rover_xy, victim["mean_enu_m"],
+                rover_radius_m, vctp=vctp, planner_mode=planner_mode, start_yaw=rover_yaw,
+                ideal_standoff_m=ideal_standoff_m, exclude_victims_xy=all_exclude,
+                extra_fine_blocked=extra_fine_blocked,
+                excluded_approaches=excl_map.get(victim["id"]),
+            )
+            res["victim_candidate"] = victim
+            res["priority_tier"] = _candidate_priority_tier(victim)
+            plans.append(res)
+        if any(p["status"] == "PLANNED" for p in plans):
+            break
     reachable = [p for p in plans if p["status"] == "PLANNED"]
     if not reachable:
         return None, plans

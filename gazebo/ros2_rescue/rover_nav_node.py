@@ -227,7 +227,9 @@ class RoverMissionCore:
         self.completed_legs = []
         self.rescue_events = []
         self.confirm_phase = None  # None | "turn" | "settle"
+        self.confirm_turn_elapsed_s = 0.0
         self.confirm_settle_s = 0.0
+        self.confirm_settle_elapsed_s = 0.0
         self.confirm_frames = 0
         self.confirm_best = None
         self.tick = 0
@@ -336,7 +338,9 @@ class RoverMissionCore:
         self.remaining_victims = [v for v in self.remaining_victims if v["id"] != cand["id"]]
         self.current_leg = chosen
         self.confirm_phase = None
+        self.confirm_turn_elapsed_s = 0.0
         self.confirm_settle_s = 0.0
+        self.confirm_settle_elapsed_s = 0.0
         self.confirm_frames = 0
         self.confirm_best = None
         self.controller = RouteNavigationController(
@@ -467,7 +471,9 @@ class RoverMissionCore:
                 dist_victim <= 1.55 and self.controller.report.status in ("STOPPED_SAFE", "BLOCKED")
             ):
                 self.confirm_phase = "turn"
+                self.confirm_turn_elapsed_s = 0.0
                 self.confirm_settle_s = 0.0
+                self.confirm_settle_elapsed_s = 0.0
                 return 0.0, 0.0, False
             if self.controller.report.status in ("STOPPED_SAFE", "FAILED"):
                 self.rescue_events.append(dict(
@@ -494,14 +500,17 @@ class RoverMissionCore:
         yaw_err = wrap_angle(desired_yaw - rpy_est[2])
 
         if self.confirm_phase == "turn":
-            if abs(yaw_err) <= 0.14:
+            self.confirm_turn_elapsed_s += dt
+            if abs(yaw_err) <= 0.14 or self.confirm_turn_elapsed_s >= 5.0:
                 self.confirm_phase = "settle"
                 self.confirm_settle_s = 0.0
+                self.confirm_settle_elapsed_s = 0.0
                 return 0.0, 0.0, False
             w_turn = float(np.clip(1.6 * yaw_err, -0.55, 0.55))
             return 0.0, w_turn, False
 
-        # Settle stationary for 2.2 s and run onboard RGB-D YOLO confirmation.
+        # Settle stationary for 2.2 s (capped at 5.0 s wall-time) and run onboard RGB-D YOLO confirmation.
+        self.confirm_settle_elapsed_s += dt
         if abs(self.estimator.speed_mps) < 0.05 and abs(self.estimator.yaw_rate_rad_s) < 0.12:
             self.confirm_settle_s += dt
         if bgr is not None and depth is not None and self.onboard_detector is not None:
@@ -521,7 +530,7 @@ class RoverMissionCore:
                     [int(cv2.IMWRITE_JPEG_QUALITY), 90],
                 )
 
-        if self.confirm_settle_s < 2.2:
+        if self.confirm_settle_s < 2.2 and self.confirm_settle_elapsed_s < 5.0:
             return 0.0, 0.0, False
 
         fused = self.confirm_best or dict(

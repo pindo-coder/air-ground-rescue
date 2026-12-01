@@ -118,7 +118,7 @@ PRIMITIVES = (
 
 def plan_igha_star(coarse_grid, states, vctp: VctpChecker, start_xy, goal_xy,
                    rover_radius_m, start_yaw=0.0, goal_yaw=None,
-                   goal_tol_m=0.45, max_expansions=35000, heuristic_weight=1.55,
+                   goal_tol_m=0.45, max_expansions=8000, heuristic_weight=1.55,
                    fine_usable_mask=None, fine_grid=None, allow_reverse=True,
                    allow_start_recovery=True, extra_fine_blocked=None):
     """Plan a VCTP-verified heading-aware route with skid-steer motion primitives."""
