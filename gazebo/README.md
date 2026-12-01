@@ -1,8 +1,26 @@
-# Gazebo Harmonic + ROS 2 Jazzy · D 山洪森林场景完整复现手册
+# Gazebo Harmonic + ROS 2 Jazzy · 全场景迁移与复现手册
 
-本分支已同步 Webots `main` 至 `8fa1611`，在 **Gazebo Sim Harmonic（8.x）+ ROS 2 Jazzy（`ros_gz_bridge`）** 上完整复现以下空地协同救援能力：
+> **分支基本信息（`feat/gazebo-all-scenes-migration`）**
+> - **基线分支**：`origin/main`（`81b5f50`）
+> - **提交范围**：**仅包含 Gazebo 场景、3D 载具/伤员/大气模型与导出/启动框架迁移，不含 `controllers/` 算法层或权重改动**（算法演进将单独提交）。
+> - **已迁移并经 Gazebo Sim 8.15.0 `gz sdf -k → Valid.` 校验的全部场景**：
+>   - **A 场景**（`A_trail` / `search_a.sdf`）：42×30 m 分块地形 + 障碍林木 + 4WD 三仓小车 + 四旋翼无人机 + 天空盒 + 全传感器
+>   - **B 场景**（`B_washout` / `search_b.sdf`）：完整 4WD 三仓小车 + 四旋翼无人机 + 天空盒 + ROS 2 运行时（补齐原静态版）
+>   - **C 场景**（`C_generalization` / `search_c.sdf`）：泛化场景 + 完整载具/无人机/天空盒（支持雾天/多姿态）
+>   - **D 场景**（`search_d.sdf` 及变体 `D-fog` / `D-lowlight` / `D-central-fog`）：84×60 m 山洪森林主场景，含三仓物资架、6 种伤员姿态、随机换装、中部沟谷危险区伤员（自动导出评测专用 `truth_override.json`）、动态横穿障碍、阴天/晴天 DDS 天空盒、44 条深度/雷达渲染隔离雾带（`visibility_flags=16`）、粒子雾深度去噪 `--depth-denoise auto`、10 Hz `/drone/rgb_preview` 与 WSLg D3D12 硬件渲染
+>   - **`smoke` 场景**（`search_smoke.sdf`）：轻量平地 3 伤员快速冒烟验证场景
+> - **快速导出与切场景**：
+>   ```bash
+>   .venv/bin/python tools/build_search_worlds.py --case all
+>   .venv/bin/python tools/export_gazebo_scene.py --case all
+>   ./gazebo/generated/A/run.sh   # 或 B / C / D / D-central-fog / smoke
+>   ```
 
-- **4WD 工业级载具与静态双仓架**：完整导出 `RescueRoverBody` + 4 个 `RescueRoverWheel`（轴距 `0.300 m`、轮距 `0.410 m`、轮径 `0.090 m`、离地 `0.090 m`，与 VCTP 几何 100% 一致）以及后甲板双仓物资释放架（静态外观，零雷达/相机遮挡、无多余碰撞体）。
+---
+
+本仓库在 **Gazebo Sim Harmonic（8.x）+ ROS 2 Jazzy（`ros_gz_bridge`）** 上完整复现以下空地协同救援能力：
+
+- **4WD 工业级载具与静态三仓架**：完整导出 `RescueRoverBody` + 4 个 `RescueRoverWheel`（轴距 `0.300 m`、轮距 `0.410 m`、轮径 `0.090 m`、离地 `0.090 m`，与 VCTP 几何 100% 一致）以及后甲板三仓物资释放架（静态外观，零雷达/相机遮挡、无多余碰撞体）。
 - **全量传感器与真值隔离**：
   - 地面车：`/rover/rgb`、`/rover/depth`、`/rover/chase_cam`、`/rover/lidar`（+ `/rover/lidar/points`）、ENU `/rover/imu`、`/rover/gps`（NavSat）、`/rover/odom`、`/rover/joint_states`（4 轮）。
   - 无人机：`/drone/rgb`、`/drone/depth`、`/drone/fpv_cam`、`/drone/gps`（光心同位）、ENU `/drone/imu`。
@@ -82,6 +100,35 @@ gz sdf -k gazebo/generated/D/search_d.sdf
   ```bash
   ./gazebo/generated/D/run.sh
   ```
+  WSLg 检测到 D3D12 时，场景预览和任务启动都会使用宿主机 GPU，并默认优先选用 NVIDIA 显卡。
+  `Drone RGB` 面板通过 `/drone/rgb_preview` 显示 10 Hz 的俯拍预览。航测继续从独立的 RGB-D 话题按原频率采样。
+
+### 建模变体（Webots 20261123 & 20261128 同步）与全场景统一导出（A / B / C / D / smoke）
+
+先生成 Webots 源场景，再按需导出任意单个或全部场景包（A、B、C、D、smoke 均包含完整 4WD 三仓小车、工业四旋翼无人机、天空盒、全量传感器与 ROS 2 运行时）：
+
+```bash
+# 一键构建并导出全部 5 个场景（gazebo/generated/{A,B,C,D,smoke}）
+.venv/bin/python tools/build_search_worlds.py --case all
+.venv/bin/python tools/export_gazebo_scene.py --case all
+
+# 也可单独导出任意场景或 D 的特殊天气 / 姿态 / 中部危险区变体
+.venv/bin/python tools/export_gazebo_scene.py --case C --weather fog --postures half_buried
+.venv/bin/python tools/export_gazebo_d.py --output gazebo/generated/D-fog \
+  --postures prone side half_buried --weather fog --dynamic-obstacle
+.venv/bin/python tools/export_gazebo_d.py --output gazebo/generated/D-lowlight \
+  --postures supine curled seated --weather lowlight
+.venv/bin/python tools/export_gazebo_d.py --output gazebo/generated/D-central-fog \
+  --central-victims --random-clothing --postures prone side half_buried --weather fog
+gz sdf -k gazebo/generated/D-central-fog/search_d.sdf
+```
+
+`--postures` 按 D 场景的三个伤员顺序应用姿势。少于三个时循环使用，未指定 `--victim-seed`/`--central-victims` 时落点和相对地面的朝向沿用 D 源场景；指定 `--central-victims` / `--victim-zone central` / `--victim-seed <seed>` / `--random-clothing` 时会复用 `tools/run_uav_rescue.py` 的可达性采样并在导出目录生成评测专用的 `truth_override.json`（运行 `gazebo/run_gazebo_mission.py --bundle-dir ...` 时会自动传给 `evaluator_node.py`，建图与车端规划节点零真值泄漏）。
+
+`--dynamic-obstacle` 加入带碰撞体的横穿方块。任务模式下从小车部署时开始以 0.25 m/s 往返，独立预览时按仿真时钟直接开始移动。
+
+`fog` 针对 OGRE2 尚不支持原生 SDF `<scene><fog>` 的限制，组合了阴天无硬阴影漫射光照（关闭平行光 `cast_shadows` 并提高灰白环境光）、重叠式贴地低洼雾与谷地高空薄雾，采用多频 fBm 云絮贴图，设置 `<particle_scatter_ratio>0</particle_scatter_ratio>`，并移除 OGRE2 禁用的 `<color_start>`/`<color_end>` 与易受路径影响的 `<color_range_image>`（也不放置会干扰 `Ogre2DepthCamera` 深度读数的静态半透明雾幕网格）。同时，由于部分 Gazebo Harmonic 8.15.0 环境下的 `Ogre2DepthCamera` 仍可能按默认 `65%` 概率对粒子产生单边偏近散射，`uav_mapper_node.py` / `run_gazebo_mission.py` 内置了 `--depth-denoise auto`（`5×5` 残差门控 `p85` 上分位数航拍深度去噪）：晴天干净帧保持原样跳过，仅当检出密集粒子散射噪点时自动恢复真值地面高程。当前雾效未按实测能见度距离标定；默认导出生成晴天场景。
+同时，`uav_mapper_node.py` 已同步接入**伤员导向 DUCPP 补拍**与 **`fill_fine_free_pinholes` 细图针孔填补**，`rover_nav_node.py` 已同步三仓默认配置（`--max-victims 3`）、0.125 m 细净空 IGHA\*、已服务伤员禁压区与 Batch 1A 安全门控。
 
 ---
 

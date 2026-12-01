@@ -1,7 +1,12 @@
 """Build the D scene's redesigned Webots 4WD rover & quadrotor drone and their Gazebo devices."""
 
+from copy import deepcopy
 from itertools import chain
 from webots_static_scene import Parameter, Placement, element, number_list
+
+# Bit 4 (0x10) tags visual-only atmospheric mist ribbons; depth & LiDAR sensors exclude it.
+MIST_VISIBILITY_FLAG = 0x00000010
+DEPTH_LIDAR_VISIBILITY_MASK = 0x0FFFFFFF ^ MIST_VISIBILITY_FLAG
 
 
 def _resolve(value, parameters):
@@ -50,6 +55,9 @@ def add_camera(link, source, namespace, rate):
     clip = element(camera, "clip")
     element(clip, "near", str(fields["minRange" if depth else "near"]))
     element(clip, "far", str(fields["maxRange" if depth else "far"]))
+    if depth:
+        element(camera, "visibility_mask", str(DEPTH_LIDAR_VISIBILITY_MASK))
+    return sensor
 
 
 def add_lidar(link, source):
@@ -61,6 +69,7 @@ def add_lidar(link, source):
     element(sensor, "always_on", "true")
     element(sensor, "update_rate", "10")
     lidar = element(sensor, "lidar")
+    element(lidar, "visibility_mask", str(DEPTH_LIDAR_VISIBILITY_MASK))
     scan = element(lidar, "scan")
     for name, samples, fov in (
         ("horizontal", fields["horizontalResolution"], fields["fieldOfView"]),
@@ -293,7 +302,16 @@ def add_drone(world, source, exporter, image_period):
     write_body(exporter, body, link, parameters=fields)
     for child in body.fields["children"]:
         if child.kind in {"Camera", "RangeFinder"}:
-            add_camera(link, child, "drone", rate=1 / image_period)
+            sensor = add_camera(link, child, "drone", rate=1 / image_period)
+            if sensor.get("name") == "rgb":
+                # Match the survey camera's pose and optics without changing its sampling cadence.
+                preview = deepcopy(sensor)
+                preview.set("name", "rgb_preview")
+                preview.find("topic").text = "/drone/rgb_preview"
+                preview.find("update_rate").text = "10"
+                preview.find("camera/image/width").text = "480"
+                preview.find("camera/image/height").text = "360"
+                link.append(preview)
         elif child.kind == "GPS":
             add_gps(link, child, "drone", rate=10)
         elif child.kind == "InertialUnit":

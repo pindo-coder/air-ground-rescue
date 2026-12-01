@@ -58,18 +58,66 @@ def load_obstacle_preset(profile, preset):
     return []
 
 
+def _resolve_bundle_sdf(bundle_dir, case="D"):
+    preferred = bundle_dir / f"search_{case.lower()}.sdf"
+    if preferred.is_file():
+        return preferred
+    legacy = bundle_dir / "search_d.sdf"
+    if legacy.is_file():
+        return legacy
+    matches = sorted(bundle_dir.glob("search_*.sdf"))
+    return matches[0] if matches else preferred
+
+
+def _build_generic_scene_map_config(case):
+    """Build a valid UAV mapping config for non-D scenes (A, B, C, smoke)."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    from export_gazebo_scene import SCENE_DEFAULTS
+
+    spec = SCENE_DEFAULTS[case]
+    truth_path = ROOT / "evaluation" / "search" / f"{case}.json"
+    truth = json.loads(truth_path.read_text(encoding="utf-8")) if truth_path.is_file() else {}
+    spawn = truth.get("spawn", [0.0, 0.0])
+    spawn_yaw = float(truth.get("spawn_yaw", 0.0))
+    bounds = [[-5.0, -5.0], [10.0, 8.0]] if case == "smoke" else [[-21.0, -15.0], [21.0, 15.0]]
+    return {
+        "scene_case": case,
+        "bounds_enu_m": bounds,
+        "resolution_m": 0.5,
+        "rover_radius_m": 0.40,
+        "max_slope_deg": 18.0,
+        "ground_seed_xy_enu_m": list(spawn),
+        "deployment_xy_enu_m": list(spawn),
+        "deployment_yaw_rad": spawn_yaw,
+        "waypoint_xy_enu_m": [float(spawn[0]) + 4.0, float(spawn[1])],
+        "flight": {
+            "altitude_enu_m": spec["aerial_altitude_m"],
+            "speed_mps": spec["aerial_speed_mps"],
+            "waypoints_xy_enu_m": spec["aerial_path"],
+            "camera_fov_rad": 1.1,
+            "stride_px": 2,
+            "min_range_m": 1.0,
+            "max_range_m": 32.0,
+        },
+    }
+
+
 def prepare_run_directory(args):
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     pid = os.getpid()
-    tag = f"gz_{args.mode}_D_{args.profile}_{args.planner}_{args.local_policy}_{stamp}_{pid}"
+    case = getattr(args, "case", "D")
+    tag = f"gz_{args.mode}_{case}_{args.profile}_{args.planner}_{args.local_policy}_{stamp}_{pid}"
     run_dir = (args.out_dir or (ROOT / "runs" / tag)).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    cfg = json.loads(PROFILES[args.profile].read_text(encoding="utf-8"))
-    if args.nadir_only:
-        cfg.pop("refinement", None)
-    elif "refinement" in cfg:
-        cfg["refinement"]["strategy"] = args.refinement_strategy
+    if case == "D":
+        cfg = json.loads(PROFILES[args.profile].read_text(encoding="utf-8"))
+        if args.nadir_only:
+            cfg.pop("refinement", None)
+        elif "refinement" in cfg:
+            cfg["refinement"]["strategy"] = args.refinement_strategy
+    else:
+        cfg = _build_generic_scene_map_config(case)
 
     flight_end_s = compute_flight_end_s(cfg)
     cfg["flight_end_s"] = flight_end_s
@@ -118,6 +166,8 @@ def _terminate_procs(procs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", default="D", choices=("A", "B", "C", "D", "smoke"),
+                        help="Target rescue scene (A, B, C, D, or smoke).")
     parser.add_argument("--mode", default="rescue", choices=("mapping", "navigation", "rescue"))
     parser.add_argument("--profile", default="full", choices=("local", "full"))
     parser.add_argument("--refinement-strategy", default="route_value", choices=("route_value", "density"))
@@ -131,22 +181,31 @@ def main():
     parser.add_argument("--local-expert-mix", type=float, default=0.0)
     parser.add_argument("--local-seed", type=int, default=17)
     parser.add_argument("--detector", default="yolo", choices=("yolo", "surrogate_rgbd"))
-    parser.add_argument("--max-victims", type=int, default=2)
-    parser.add_argument("--obstacle", default="none", choices=("none", "detour", "block"))
+    parser.add_argument("--max-victims", type=int, default=3)
+    parser.add_argument("--obstacle", default="none",
+                        choices=("none", "detour", "block", "dynamic", "canopy_block"))
     parser.add_argument("--timeout-s", type=float, default=240.0)
     parser.add_argument("--gps-noise-m", type=float, default=0.04)
-    parser.add_argument("--bundle-dir", type=Path, default=BUNDLE_DIR)
+    parser.add_argument("--bundle-dir", type=Path, default=None)
+    parser.add_argument("--truth-override", type=Path, default=None,
+                        help="Optional evaluator-only truth_override.json (auto-detected from --bundle-dir if present).")
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--headless", action="store_true", help="Run Gazebo server-only (-s -r).")
     parser.add_argument("--record-cameras", action="store_true")
+    parser.add_argument(
+        "--depth-denoise", default="auto", choices=("auto", "on", "off"),
+        help="Aerial depth particle-scatter denoiser mode for UAV mapping (auto, on, off).",
+    )
     parser.add_argument("--gz-partition", default="", help="Optional GZ_PARTITION to isolate concurrent Gazebo instances.")
     parser.add_argument("--python", default=sys.executable, help="Python executable for ROS 2 nodes.")
     args = parser.parse_args()
 
-    sdf_path = args.bundle_dir / "search_d.sdf"
-    env_json = args.bundle_dir / "environment.json"
+    bundle_dir = (args.bundle_dir or (ROOT / "gazebo" / "generated" / args.case)).resolve()
+    args.bundle_dir = bundle_dir
+    sdf_path = _resolve_bundle_sdf(bundle_dir, args.case)
+    env_json = bundle_dir / "environment.json"
     if not sdf_path.is_file():
-        parser.error(f"Missing {sdf_path}. Run `python3 tools/export_gazebo_d.py` first.")
+        parser.error(f"Missing {sdf_path}. Run `python3 tools/export_gazebo_scene.py --case {args.case}` first.")
 
     # Offline YOLO can import OpenCV and set Qt plugin paths for its own GUI.
     # Keep the original environment for Gazebo's native Qt runtime.
@@ -185,6 +244,7 @@ def main():
                 "--flight-end", str(flight_end_s),
                 "--gps-noise-m", str(args.gps_noise_m),
                 "--environment-json", str(env_json),
+                "--depth-denoise", args.depth_denoise,
             ]
             if args.mode == "rescue":
                 mapper_cmd.extend(["--detector", args.detector])
@@ -204,10 +264,18 @@ def main():
             args.python, str(EVAL_NODE),
             "--run-dir", str(run_dir),
             "--mode", args.mode,
+            "--world-name", sdf_path.stem,
+            "--scene-case", args.case,
             "--target-deliveries", str(args.max_victims),
         ]
         if obstacles_path:
             eval_cmd.extend(["--obstacles-json", str(obstacles_path)])
+        truth_override = args.truth_override or (
+            (args.bundle_dir / "truth_override.json")
+            if (args.bundle_dir / "truth_override.json").is_file() else None
+        )
+        if truth_override is not None:
+            eval_cmd.extend(["--truth-override", str(truth_override)])
         eval_proc = subprocess.Popen(eval_cmd, env=env)
         procs.append(eval_proc)
 

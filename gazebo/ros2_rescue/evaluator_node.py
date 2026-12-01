@@ -400,7 +400,8 @@ def run_ros2_evaluator(args):
                 parameter_overrides=[RosParam("use_sim_time", RosParam.Type.BOOL, True)],
             )
             self.folder = Path(args.run_dir)
-            self.terrain = json.loads((ROOT / "evaluation/search/D.json").read_text(encoding="utf-8"))
+            scene_case = getattr(args, "scene_case", "D") or "D"
+            self.terrain = json.loads((ROOT / f"evaluation/search/{scene_case}.json").read_text(encoding="utf-8"))
             self.obstacles_spec = []
             if args.obstacles_json and Path(args.obstacles_json).is_file():
                 self.obstacles_spec = json.loads(Path(args.obstacles_json).read_text(encoding="utf-8"))
@@ -535,9 +536,10 @@ def main():
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--mode", default="navigation", choices=("navigation", "rescue"))
     parser.add_argument("--world-name", default="search_d")
+    parser.add_argument("--scene-case", default="D", choices=("A", "B", "C", "D", "smoke"))
     parser.add_argument("--obstacles-json", default="")
     parser.add_argument("--truth-override", default="")
-    parser.add_argument("--target-deliveries", type=int, default=2)
+    parser.add_argument("--target-deliveries", type=int, default=3)
     args = parser.parse_args()
     run_ros2_evaluator(args)
 

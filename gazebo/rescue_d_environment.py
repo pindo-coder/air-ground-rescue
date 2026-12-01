@@ -62,7 +62,7 @@ class RescueDEnvironment:
         self.survey_mission = None
         self.oblique_schedule = None
         self.rover_parked = False
-        self.rover_deployed = False
+        self.rover_deployed_at_s = None
         if self.run_dir is not None:
             mission_file = self.run_dir / "map_config.json"
             if mission_file.is_file():
@@ -96,7 +96,7 @@ class RescueDEnvironment:
         except Exception:
             return None
 
-    def _update_rover_staging(self, ecm):
+    def _update_rover_staging(self, ecm, seconds):
         if self.run_dir is None or self.survey_mission is None:
             return
         rover = self.world.model_by_name(ecm, "rover")
@@ -109,12 +109,12 @@ class RescueDEnvironment:
             if not self.rover_parked:
                 Model(rover).set_world_pose_cmd(ecm, Pose3d(*parking_xyz, 0.0, 0.0, 0.0))
                 self.rover_parked = True
-        elif map_ready and not self.rover_deployed and deploy_xy is not None:
+        elif map_ready and self.rover_deployed_at_s is None and deploy_xy is not None:
             dx, dy = float(deploy_xy[0]), float(deploy_xy[1])
             dz = self.ground_height(dx, dy) + 0.02
             yaw = float(self.survey_mission.get("deployment_yaw_rad", 0.0))
             Model(rover).set_world_pose_cmd(ecm, Pose3d(dx, dy, dz, 0.0, 0.0, yaw))
-            self.rover_deployed = True
+            self.rover_deployed_at_s = seconds
 
     def pre_update(self, info, ecm):
         if info.paused:
@@ -125,7 +125,7 @@ class RescueDEnvironment:
             return
         self.last_step = step
 
-        self._update_rover_staging(ecm)
+        self._update_rover_staging(ecm, seconds)
 
         # Optional live pose override from external ROS 2 controller (e.g., interactive re-survey).
         drone_override = None
@@ -154,10 +154,16 @@ class RescueDEnvironment:
                         ecm, Pose3d(xyz[0], xyz[1], xyz[2], roll, pitch, yaw)
                     )
                     continue
-            (x, y), yaw = path_pose(route["path"], route["speed_mps"], seconds, route["phase_s"])
+            elapsed_s = seconds
+            if route.get("start_on_deployment") and self.survey_mission is not None:
+                if self.rover_deployed_at_s is None:
+                    continue
+                elapsed_s -= self.rover_deployed_at_s
+            (x, y), yaw = path_pose(route["path"], route["speed_mps"], elapsed_s, route["phase_s"])
+            yaw = route.get("yaw_rad", yaw)
             altitude = route.get("altitude_enu_m")
             if altitude is None:
-                altitude = self.ground_height(x, y) + route["height_m"] / 2
+                altitude = self.ground_height(x, y) + route["height_m"] / 2 + route.get("ground_offset_m", 0.0)
             Model(entity).set_world_pose_cmd(ecm, Pose3d(x, y, altitude, 0.0, 0.0, yaw))
 
 
