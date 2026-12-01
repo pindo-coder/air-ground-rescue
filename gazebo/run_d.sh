@@ -21,7 +21,17 @@ if [[ -S "$wsl_display" ]]; then
     fi
 fi
 
-world="$bundle_dir/search_d.sdf"
+world="${GZ_WORLD_SDF:-}"
+if [[ -z "$world" ]]; then
+    if [[ -f "$bundle_dir/search_d.sdf" ]]; then
+        world="$bundle_dir/search_d.sdf"
+    else
+        shopt -s nullglob
+        sdfs=("$bundle_dir"/search_*.sdf)
+        shopt -u nullglob
+        world="${sdfs[0]:-$bundle_dir/search_d.sdf}"
+    fi
+fi
 if [[ $# -ne 0 || ! -S "$wsl_display" ]]; then
     exec gz sim -r "$world" "$@"
 fi

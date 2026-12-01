@@ -85,12 +85,17 @@ gz sdf -k gazebo/generated/D/search_d.sdf
   WSLg 检测到 D3D12 时，场景预览和任务启动都会使用宿主机 GPU，并默认优先选用 NVIDIA 显卡。
   `Drone RGB` 面板通过 `/drone/rgb_preview` 显示 10 Hz 的俯拍预览。航测继续从独立的 RGB-D 话题按原频率采样。
 
-### 建模变体（Webots 20261123 & 20261128 同步）
+### 建模变体（Webots 20261123 & 20261128 同步）与全场景统一导出（A / B / C / D / smoke）
 
-先生成 D 的 Webots 源场景，再导出独立的 Gazebo 包（支持多姿态伤员、雾天/低光照、动态横穿障碍、以及 `20261128` 新增的中部沟谷/废墟危险区伤员与随机换装）：
+先生成 Webots 源场景，再按需导出任意单个或全部场景包（A、B、C、D、smoke 均包含完整 4WD 三仓小车、工业四旋翼无人机、天空盒、全量传感器与 ROS 2 运行时）：
 
 ```bash
-.venv/bin/python tools/build_search_worlds.py --case D
+# 一键构建并导出全部 5 个场景（gazebo/generated/{A,B,C,D,smoke}）
+.venv/bin/python tools/build_search_worlds.py --case all
+.venv/bin/python tools/export_gazebo_scene.py --case all
+
+# 也可单独导出任意场景或 D 的特殊天气 / 姿态 / 中部危险区变体
+.venv/bin/python tools/export_gazebo_scene.py --case C --weather fog --postures half_buried
 .venv/bin/python tools/export_gazebo_d.py --output gazebo/generated/D-fog \
   --postures prone side half_buried --weather fog --dynamic-obstacle
 .venv/bin/python tools/export_gazebo_d.py --output gazebo/generated/D-lowlight \
