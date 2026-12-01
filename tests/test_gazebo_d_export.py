@@ -229,6 +229,24 @@ class GazeboDExportTest(unittest.TestCase):
             env = json.loads((bundle / "environment.json").read_text(encoding="utf-8"))
             self.assertEqual(env["scene_variant"]["victim_zone"], "central")
             self.assertEqual(env["scene_variant"]["weather"], "fog")
+            self.assertEqual(world.findtext("./scene/sky/cubemap_uri"), "misty_skybox.dds")
+            self.assertTrue((bundle / "misty_skybox.dds").is_file())
+            self.assertEqual(world.findtext("./scene/shadows"), "false")
+
+            mist_banks = world.find("./model[@name='valley_mist_banks']")
+            self.assertIsNotNone(mist_banks)
+            self.assertIsNone(mist_banks.find(".//collision"))
+            ribbons = mist_banks.findall("./link/visual")
+            self.assertEqual(len(ribbons), 44)
+            self.assertTrue(all(v.findtext("visibility_flags") == "16" for v in ribbons))
+            # Depth cameras and GPU LiDAR must mask out atmospheric mist ribbons (bit 4 = 16).
+            for xpath in (
+                "./model[@name='rover']/link[@name='chassis']/sensor[@name='depth']/camera/visibility_mask",
+                "./model[@name='rover']/link[@name='chassis']/sensor[@name='lidar']/lidar/visibility_mask",
+                "./model[@name='drone']/link[@name='body']/sensor[@name='depth']/camera/visibility_mask",
+            ):
+                mask = int(world.findtext(xpath))
+                self.assertEqual(mask & 16, 0)
 
             model_names = ("casualty", "search_victim_2", "search_victim_3")
             for name, vic in zip(model_names, truth["victims"]):

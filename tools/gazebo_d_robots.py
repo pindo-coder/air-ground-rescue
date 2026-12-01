@@ -4,6 +4,10 @@ from copy import deepcopy
 from itertools import chain
 from webots_static_scene import Parameter, Placement, element, number_list
 
+# Bit 4 (0x10) tags visual-only atmospheric mist ribbons; depth & LiDAR sensors exclude it.
+MIST_VISIBILITY_FLAG = 0x00000010
+DEPTH_LIDAR_VISIBILITY_MASK = 0x0FFFFFFF ^ MIST_VISIBILITY_FLAG
+
 
 def _resolve(value, parameters):
     if isinstance(value, Parameter):
@@ -51,6 +55,8 @@ def add_camera(link, source, namespace, rate):
     clip = element(camera, "clip")
     element(clip, "near", str(fields["minRange" if depth else "near"]))
     element(clip, "far", str(fields["maxRange" if depth else "far"]))
+    if depth:
+        element(camera, "visibility_mask", str(DEPTH_LIDAR_VISIBILITY_MASK))
     return sensor
 
 
@@ -63,6 +69,7 @@ def add_lidar(link, source):
     element(sensor, "always_on", "true")
     element(sensor, "update_rate", "10")
     lidar = element(sensor, "lidar")
+    element(lidar, "visibility_mask", str(DEPTH_LIDAR_VISIBILITY_MASK))
     scan = element(lidar, "scan")
     for name, samples, fov in (
         ("horizontal", fields["horizontalResolution"], fields["fieldOfView"]),

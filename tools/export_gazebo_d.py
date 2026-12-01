@@ -6,10 +6,11 @@ import math
 from pathlib import Path
 import random
 import shutil
+import struct
 import xml.etree.ElementTree as ET
 
 from export_gazebo_b import add_overview_gui, terrain_grid, terrain_normal, write_terrain_obj
-from gazebo_d_robots import add_drone, add_rover
+from gazebo_d_robots import MIST_VISIBILITY_FLAG, add_drone, add_rover
 from posture_casualty import ALL_POSTURES, build_posture_casualty_vrml, casualty_posture_vrml
 from webots_static_scene import Parser, Placement, StaticScene, element, number_list
 
@@ -31,11 +32,12 @@ WEATHER_PRESETS = {
         "cast_shadows": None,
     },
     "fog": {
-        "ambient": "0.58 0.61 0.63 1",
-        "background": "0.74 0.78 0.80 1",
-        "intensities": (0.42, 0.48),
-        "diffuses": ("0.82 0.86 0.89 1", "0.76 0.82 0.86 1"),
+        "ambient": "0.62 0.65 0.68 1",
+        "background": "0.70 0.74 0.77 1",
+        "intensities": (0.36, 0.44),
+        "diffuses": ("0.92 0.95 0.98 1", "0.80 0.86 0.92 1"),
         "cast_shadows": False,
+        "scene_shadows": False,
     },
 }
 DYNAMIC_CROSSING = {
@@ -81,7 +83,7 @@ def terrain_collision_tiles(output, grid):
             yield path
 
 
-def add_terrain(world, source, exporter, grid):
+def add_terrain(world, source, exporter, grid, damp=False):
     model = element(world, "model", name="terrain")
     Placement().child(source).write(model)
     element(model, "static", "true")
@@ -90,6 +92,10 @@ def add_terrain(world, source, exporter, grid):
     element(element(element(visual, "geometry"), "mesh"), "uri", "terrain.obj")
     shape, = source.fields["children"]
     exporter.material(visual, shape.fields["appearance"])
+    if damp:
+        rough = visual.find("./material/pbr/metal/roughness")
+        if rough is not None:
+            rough.text = "0.74"
     for path in terrain_collision_tiles(exporter.output, grid):
         collision = element(link, "collision", name=path.stem)
         uri = path.relative_to(exporter.output).as_posix()
@@ -156,13 +162,183 @@ def write_fog_texture(path, peak_alpha, seed=17):
             if i in (0, width - 1) or j in (0, width - 1) or r2 >= 1.0:
                 alpha = 0
             else:
-                radial = (1.0 - r2) ** 2.2
-                wisp = 0.42 + 0.58 * fbm[j * width + i]
+                radial = (1.0 - r2) ** 2.0
+                wisp = 0.45 + 0.55 * fbm[j * width + i]
                 alpha = max(0, min(255, round(peak_alpha * radial * wisp)))
-            pixels.append((190, 200, 205, alpha))
+            pixels.append((222, 230, 235, alpha))
     image = Image.new("RGBA", (width, width))
     image.putdata(pixels)
     image.save(path)
+
+
+def write_dds_cubemap(path, face_paths, size=256):
+    """Pack 6 cubemap face images (+X, -X, +Y, -Y, +Z, -Z) into an uncompressed BGRA8 DDS cubemap."""
+    from PIL import Image
+
+    resample = getattr(Image, "Resampling", Image).BILINEAR
+    pitch = size * 4
+    # DDS_HEADER (124 bytes): CAPS|HEIGHT|WIDTH|PITCH|PIXELFORMAT, A8R8G8B8, CUBEMAP ALL 6 FACES
+    header = struct.pack(
+        "<4s7I11I8I4I",
+        b"DDS ",
+        124,
+        0x0000100F,  # DDSD_CAPS | HEIGHT | WIDTH | PITCH | PIXELFORMAT
+        size,
+        size,
+        pitch,
+        0,
+        1,           # mipMapCount = 1
+        *([0] * 11),
+        32,          # ddspf.dwSize
+        0x00000041,  # DDPF_RGB | DDPF_ALPHAPIXELS
+        0,           # fourCC (uncompressed)
+        32,          # dwRGBBitCount
+        0x00FF0000,  # R mask
+        0x0000FF00,  # G mask
+        0x000000FF,  # B mask
+        0xFF000000,  # A mask
+        0x00001008,  # DDSCAPS_COMPLEX | DDSCAPS_TEXTURE
+        0x0000FE00,  # DDSCAPS2_CUBEMAP | ALL 6 FACES
+        0,
+        0,
+    )
+    with Path(path).open("wb") as out:
+        out.write(header)
+        for face_path in face_paths:
+            with Image.open(face_path) as img:
+                rgb = img.convert("RGB").resize((size, size), resample)
+                raw = rgb.tobytes()
+                bgra = bytearray(size * size * 4)
+                bgra[0::4] = raw[2::3]
+                bgra[1::4] = raw[1::3]
+                bgra[2::4] = raw[0::3]
+                bgra[3::4] = b"\xff" * (size * size)
+                out.write(bgra)
+
+
+def add_skybox(scene, output, weather):
+    """Attach a procedural overcast stratus (fog) or mountain (clear) DDS skybox to OGRE2."""
+    sky_dir = ROOT / "worlds" / "textures" / "sky"
+    face_order = ("right", "left", "top", "bottom", "front", "back")
+    if weather == "fog":
+        import fog_atmosphere
+
+        fog_atmosphere.ensure_misty_skybox_assets(force=False)
+        faces = [sky_dir / f"{fog_atmosphere.SKY_PREFIX}_{f}.jpg" for f in face_order]
+        dds_name = "misty_skybox.dds"
+    elif weather == "clear":
+        faces = [sky_dir / f"mountains_{f}.jpg" for f in face_order]
+        dds_name = "clear_skybox.dds"
+    else:
+        return
+    if not all(p.is_file() for p in faces):
+        return
+    write_dds_cubemap(output / dds_name, faces, size=256)
+    sky = element(scene, "sky")
+    element(sky, "cubemap_uri", dds_name)
+
+
+def _write_double_sided_quad_obj(path):
+    """Write a unit 1x1 UV-mapped double-sided horizontal quad in local XY for mist ribbons."""
+    Path(path).write_text(
+        "# Double-sided mist ribbon quad\n"
+        "v -0.5 -0.5 0.0\n"
+        "v  0.5 -0.5 0.0\n"
+        "v  0.5  0.5 0.0\n"
+        "v -0.5  0.5 0.0\n"
+        "vt 0.0 0.0\n"
+        "vt 1.0 0.0\n"
+        "vt 1.0 1.0\n"
+        "vt 0.0 1.0\n"
+        "vn 0.0 0.0 1.0\n"
+        "vn 0.0 0.0 -1.0\n"
+        "f 1/1/1 2/2/1 3/3/1\n"
+        "f 1/1/1 3/3/1 4/4/1\n"
+        "f 1/1/2 3/3/2 2/2/2\n"
+        "f 1/1/2 4/4/2 3/3/2\n",
+        encoding="ascii",
+    )
+
+
+def add_valley_mist_banks(world, output, terrain, grid, seed=71):
+    """Port Webots 20261128 perimeter + inner gully mist ribbons with depth/LiDAR visibility isolation."""
+    import fog_atmosphere
+
+    fog_atmosphere.ensure_misty_skybox_assets(force=False)
+    mist_src = fog_atmosphere.TEX_DIR / fog_atmosphere.MIST_TEX_NAME
+    if not mist_src.is_file():
+        return
+    mist_tex = fog_atmosphere.MIST_TEX_NAME
+    shutil.copyfile(mist_src, output / mist_tex)
+    quad_obj = "mist_quad.obj"
+    _write_double_sided_quad_obj(output / quad_obj)
+
+    nx, ny, dx, dy, heights = grid
+    tx, ty, tz = terrain.fields["translation"]
+
+    def _sample_z(px, py):
+        ci = max(0, min(nx - 1, int(round((px - tx) / dx))))
+        rj = max(0, min(ny - 1, int(round((py - ty) / dy))))
+        bz = float(tz + heights[rj * nx + ci])
+        return fog_atmosphere._distant_hill_z(px, py, bz)
+
+    def _safe_max_z(cx, cy, sx, sy):
+        return max(
+            _sample_z(cx + ox * sx, cy + oy * sy)
+            for ox in (-0.45, 0.0, 0.45)
+            for oy in (-0.45, 0.0, 0.45)
+        )
+
+    model = element(world, "model", name="valley_mist_banks")
+    element(model, "static", "true")
+    link = element(model, "link", name="ribbons")
+
+    rng = random.Random(seed)
+    ribbons = []
+    # 1. Outer mountain mist banks (28 ribbons matching fog_atmosphere.py)
+    for r_min, r_max, count, (sx, sy), (dz_lo, dz_hi) in (
+        (48.0, 62.0, 14, (18.0, 14.0), (1.2, 3.6)),
+        (64.0, 82.0, 14, (24.0, 18.0), (2.4, 5.8)),
+    ):
+        for k in range(count):
+            ang = 2.0 * math.pi * (k + rng.uniform(-0.20, 0.20)) / count
+            rad = rng.uniform(r_min, r_max)
+            x = rad * math.cos(ang) * 1.12
+            y = rad * math.sin(ang) * 0.88
+            z = _safe_max_z(x, y, sx, sy) + rng.uniform(dz_lo, dz_hi)
+            yaw = ang + rng.uniform(-0.5, 0.5)
+            ribbons.append((f"outer_mist_{len(ribbons)}", x, y, z, 0.0, 0.0, yaw, sx, sy))
+
+    # 2. Inner gully & hollow mist ribbons (16 ribbons matching fog_atmosphere.py)
+    gully_spots = (
+        (-1.5, -13.0, 10.5, 7.5), (1.5, -6.5, 11.5, 8.0), (-0.5, 1.0, 12.0, 8.5),
+        (2.0, 8.0, 12.0, 8.5), (0.0, 14.5, 13.0, 9.0),
+        (11.0, -14.0, 12.0, 8.5), (16.0, -8.5, 12.5, 9.0), (22.0, 2.0, 13.5, 9.5),
+        (-16.0, 8.0, 12.5, 9.0), (-11.0, 16.0, 13.0, 9.0), (14.0, 16.5, 13.0, 9.0),
+        (28.0, -15.0, 13.0, 9.0), (-26.0, 14.0, 13.5, 9.5), (30.0, 14.0, 14.0, 9.5),
+        (7.0, -21.0, 12.0, 8.5), (-7.5, 22.0, 13.5, 9.5),
+    )
+    for gx, gy, sx, sy in gully_spots:
+        z = _safe_max_z(gx, gy, sx, sy) + rng.uniform(0.80, 1.85)
+        yaw = rng.uniform(-0.8, 0.8)
+        ribbons.append((f"gully_mist_{len(ribbons)}", gx, gy, z, 0.0, 0.0, yaw, sx, sy))
+
+    for name, x, y, z, roll, pitch, yaw, sx, sy in ribbons:
+        vis = element(link, "visual", name=name)
+        element(vis, "pose", number_list((x, y, z, roll, pitch, yaw)))
+        element(vis, "cast_shadows", "false")
+        element(vis, "visibility_flags", str(MIST_VISIBILITY_FLAG))
+        mesh = element(element(vis, "geometry"), "mesh")
+        element(mesh, "uri", quad_obj)
+        element(mesh, "scale", number_list((sx, sy, 1.0)))
+        mat = element(vis, "material")
+        element(mat, "diffuse", "0.86 0.90 0.92 1")
+        element(mat, "emissive", "0.24 0.27 0.29 1")
+        element(mat, "double_sided", "true")
+        metal = element(element(mat, "pbr"), "metal")
+        element(metal, "albedo_map", mist_tex)
+        element(metal, "roughness", "1.0")
+        element(metal, "metalness", "0.0")
 
 
 def add_fog_emitter(link, name, texture, center, size, particle_width, rate, lifetime,
@@ -187,8 +363,8 @@ def add_valley_fog(world, output, terrain, grid):
     """Use local relief for overlapping ground mist, with a fainter haze above the valley."""
     ground_texture = "valley_fog.png"
     haze_texture = "valley_haze.png"
-    write_fog_texture(output / ground_texture, peak_alpha=46, seed=17)
-    write_fog_texture(output / haze_texture, peak_alpha=32, seed=29)
+    write_fog_texture(output / ground_texture, peak_alpha=72, seed=17)
+    write_fog_texture(output / haze_texture, peak_alpha=46, seed=29)
 
     element(world, "plugin", filename="gz-sim-particle-emitter-system",
             name="gz::sim::systems::ParticleEmitter")
@@ -212,15 +388,15 @@ def add_valley_fog(world, output, terrain, grid):
             add_fog_emitter(
                 link, f"ground_mist_{row}_{column}", ground_texture,
                 (x + (i0 + i1) * dx / 2, y + (j0 + j1) * dy / 2, floor + 2.0),
-                ((i1 - i0) * dx * 1.25, (j1 - j0) * dy * 1.25, 4.0),
-                particle_width=5.4, rate=10, lifetime=11, scale_rate=0.15,
+                ((i1 - i0) * dx * 1.25, (j1 - j0) * dy * 1.25, 4.2),
+                particle_width=6.2, rate=14, lifetime=12, scale_rate=0.16,
             )
 
     sx, sy = (nx - 1) * dx, (ny - 1) * dy
     haze_base = sorted(low_ground)[len(low_ground) // 2]
     add_fog_emitter(
         link, "valley_haze", haze_texture, (x + sx / 2, y + sy / 2, haze_base + 7.5),
-        (sx, sy, 6.2), particle_width=9.0, rate=16, lifetime=11, scale_rate=0.18,
+        (sx, sy, 6.5), particle_width=10.5, rate=22, lifetime=12, scale_rate=0.18,
     )
 
 
@@ -302,7 +478,7 @@ def apply_sampled_casualties(named, *, victim_zone="full", victim_seed=None,
                 xy=v["xy"],
                 yaw_rad=v["yaw_rad"],
                 posture=v.get("posture", "supine"),
-                color=v.get("shirt_color", "default_blue"),
+                color=v.get("color_name", v.get("shirt_color", "default_blue")),
             )
             for v in sampled
         ],
@@ -412,6 +588,10 @@ def export(output, *, postures=(), weather="clear", dynamic_obstacle=False,
     }
     element(scene, "ambient", preset["ambient"])
     element(scene, "background", preset["background"])
+    if preset.get("scene_shadows") is False:
+        element(scene, "shadows", "false")
+    output.mkdir(parents=True, exist_ok=True)
+    add_skybox(scene, output, weather)
 
     spherical = element(world, "spherical_coordinates")
     element(spherical, "surface_model", "EARTH_WGS84")
@@ -442,12 +622,12 @@ def export(output, *, postures=(), weather="clear", dynamic_obstacle=False,
     )
     add_gui(world, named["SCENE_VIEW"])
 
-    output.mkdir(parents=True, exist_ok=True)
     exporter = StaticScene(ROOT, output)
-    add_terrain(world, terrain, exporter, grid)
+    add_terrain(world, terrain, exporter, grid, damp=(weather == "fog"))
     add_rover_parking_platform(world)
     if weather == "fog":
         add_valley_fog(world, output, terrain, grid)
+        add_valley_mist_banks(world, output, terrain, grid)
     if dynamic_obstacle:
         add_dynamic_crossing(world)
     for node in nodes:
