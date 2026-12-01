@@ -15,6 +15,7 @@ import threading
 
 import cv2
 import numpy as np
+from scipy.ndimage import percentile_filter
 
 ROOT = Path(__file__).resolve().parents[2]
 for rel in ("controllers/uav_mapper", "controllers/uav_map_rover", "controllers/search_agent", "gazebo/ros2_rescue"):
@@ -36,6 +37,7 @@ from survey_map import (
     binned_surfaces,
     classify,
     compose_fine_ground,
+    fill_fine_free_pinholes,
     sampled_pixels,
     save_prior,
 )
@@ -59,12 +61,52 @@ def _write_json_atomic(path, payload):
     tmp.replace(path)
 
 
+def denoise_aerial_depth(
+    raw_depth,
+    mode="auto",
+    window_size=5,
+    percentile=85.0,
+    min_drop_m=0.45,
+    speckle_threshold=0.15,
+):
+    """Suppress one-sided near-range particle scatter in aerial depth frames.
+
+    In `auto` mode, inspects horizontal adjacent depth jumps (>= 1.0 m) and
+    returns `raw_depth` untouched when the frame is clean (typically < 3%),
+    activating a residual-gated `window_size x window_size` upper-percentile
+    filter only when severe speckle (>= `speckle_threshold`) is present.
+    Returns `(depth_float32, applied_bool)`.
+    """
+    if mode not in ("auto", "on", "off"):
+        raise ValueError(f"Unsupported depth denoise mode: {mode}")
+    arr = np.asarray(raw_depth, dtype=np.float32)
+    if mode == "off" or arr.ndim != 2 or arr.shape[0] < 2 or arr.shape[1] < 2:
+        return arr, False
+    valid = np.isfinite(arr) & (arr > 0.0)
+    if not np.any(valid):
+        return arr, False
+    if mode == "auto":
+        pair_valid = valid[:, 1:] & valid[:, :-1]
+        if not np.any(pair_valid):
+            return arr, False
+        jumps = np.abs(arr[:, 1:] - arr[:, :-1])[pair_valid]
+        if float(np.mean(jumps >= 1.0)) < float(speckle_threshold):
+            return arr, False
+    work = np.where(valid, arr, -np.inf).astype(np.float32, copy=False)
+    ref = percentile_filter(work, percentile=float(percentile), size=int(window_size), mode="nearest")
+    out = arr.copy()
+    spike = valid & np.isfinite(ref) & ((ref - arr) >= float(min_drop_m))
+    out[spike] = ref[spike]
+    return out, True
+
+
 class UavMapperRos2Node:
     """Core state machine usable both inside rclpy.Node and in offline unit tests."""
 
     def __init__(self, run_dir, flight_end_s, detector_mode=None, gps_noise_m=0.04,
                  fov_rad=1.1, min_range_m=0.2, max_range_m=24.0,
-                 spherical_origin=None, record_fpv=False):
+                 spherical_origin=None, record_fpv=False,
+                 depth_denoise="auto", depth_denoise_window=5, depth_denoise_percentile=85.0):
         self.folder = Path(run_dir)
         self.folder.mkdir(parents=True, exist_ok=True)
         self.settings = json.loads((self.folder / "map_config.json").read_text(encoding="utf-8"))
@@ -75,6 +117,10 @@ class UavMapperRos2Node:
         self.max_range = float(max_range_m)
         self.stride = int(self.settings.get("sample_stride_px", 4))
         self.record_fpv = bool(record_fpv)
+        self.depth_denoise = str(depth_denoise)
+        self.depth_denoise_window = int(depth_denoise_window)
+        self.depth_denoise_percentile = float(depth_denoise_percentile)
+        self.denoised_frame_count = 0
 
         origin = spherical_origin or {}
         self.navsat = NavSatToEnu(
@@ -147,9 +193,17 @@ class UavMapperRos2Node:
             if np.isfinite(origin).all() and np.isfinite(attitude).all():
                 self.captured_secs.add(sec_bucket)
                 self.height, self.width = raw_depth.shape
+                depth_used, denoised = denoise_aerial_depth(
+                    raw_depth,
+                    mode=self.depth_denoise,
+                    window_size=self.depth_denoise_window,
+                    percentile=self.depth_denoise_percentile,
+                )
+                if denoised:
+                    self.denoised_frame_count += 1
                 orientation = (attitude_matrix(*attitude) if self.baseline is None
                                else quat_xyzw_to_matrix(*quat_xyzw))
-                z = raw_depth[::self.stride, ::self.stride].copy()
+                z = depth_used[::self.stride, ::self.stride].copy()
                 rgb_sub = bgr_full[::self.stride, ::self.stride, ::-1].copy()
                 pixels, _ = sampled_pixels(z, self.stride, self.min_range, self.max_range)
                 points = aerial_pixels_enu(
@@ -163,7 +217,7 @@ class UavMapperRos2Node:
                     self.upper_views.append(high)
                     if self.victim_detector is not None:
                         cands = aerial_candidates(
-                            self.victim_detector, bgr_full, raw_depth, origin, attitude, self.fov
+                            self.victim_detector, bgr_full, depth_used, origin, attitude, self.fov
                         )
                         self.raw_victim_hits += len(cands)
                         if cands:
@@ -197,7 +251,13 @@ class UavMapperRos2Node:
                 self.finalize()
                 return True
             save_prior(self.folder / "uav_map_nadir.npz", self.grid, self.baseline, self.timestamps[-1])
-            self.schedule = schedule_oblique(self.grid, self.baseline, self.settings, now_s)
+            prelim_victims = (
+                self.victim_tracker.export(min_views=1)
+                if self.victim_tracker is not None else None
+            )
+            self.schedule = schedule_oblique(
+                self.grid, self.baseline, self.settings, now_s, detected_victims=prelim_victims,
+            )
             self.capture_times = {int(item["capture_s"]) for item in self.schedule["stations"]}
             _write_json_atomic(self.folder / "oblique_survey.json", self.schedule)
             print(
@@ -235,6 +295,13 @@ class UavMapperRos2Node:
             survey_phase=self.phases,
         )
         print(f"[ROS2 UAV mapper] Captured {len(self.timestamps)} synchronized observations.", flush=True)
+        if self.denoised_frame_count > 0:
+            print(
+                f"[ROS2 UAV mapper] Denoised {self.denoised_frame_count}/{len(self.timestamps)} "
+                f"foggy aerial depth frame(s) (mode={self.depth_denoise}, "
+                f"{self.depth_denoise_window}x{self.depth_denoise_window} p{self.depth_denoise_percentile:g}).",
+                flush=True,
+            )
 
         result = self.baseline
         if self.schedule is not None:
@@ -250,6 +317,9 @@ class UavMapperRos2Node:
 
         fine_ground = compose_fine_ground(
             self.grid, self.fine_views, result["states"], result["ground_z_m"], subdiv=4
+        )
+        fine_ground = fill_fine_free_pinholes(
+            self.grid, fine_ground, result["ground_z_m"], result["states"], subdiv=4
         )
         result["fine_ground_z_m"] = fine_ground
         result["fine_resolution_m"] = np.float32(self.grid.resolution / 4.0)
@@ -301,6 +371,9 @@ def run_ros2_mapper(args):
                 gps_noise_m=args.gps_noise_m,
                 spherical_origin=env_meta.get("spherical_origin"),
                 record_fpv=args.record_fpv,
+                depth_denoise=args.depth_denoise,
+                depth_denoise_window=args.depth_denoise_window,
+                depth_denoise_percentile=args.depth_denoise_percentile,
             )
             self._lock = threading.Lock()
             self._latest_rgb = None
@@ -387,6 +460,9 @@ def main():
     parser.add_argument("--gps-noise-m", type=float, default=0.04)
     parser.add_argument("--environment-json", type=Path, default=None)
     parser.add_argument("--record-fpv", action="store_true")
+    parser.add_argument("--depth-denoise", default="auto", choices=("auto", "on", "off"))
+    parser.add_argument("--depth-denoise-window", type=int, default=5)
+    parser.add_argument("--depth-denoise-percentile", type=float, default=85.0)
     args = parser.parse_args()
     run_ros2_mapper(args)
 

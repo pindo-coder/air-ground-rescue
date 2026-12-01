@@ -445,6 +445,7 @@ def run_rescue_mission(robot, folder, settings, grid, states, layers, map_file, 
     common = json.loads((ROOT / "config/search/common.json").read_text(encoding="utf-8"))
     score_min = float(common["detection_score_min"][detector_mode])
     cargo = int(os.environ.get("UAV_RESCUE_MAX_VICTIMS", str(common["cargo_capacity"])))
+    initial_cargo = cargo
 
     if str(ROOT / "controllers/search_agent") not in sys.path:
         sys.path.insert(0, str(ROOT / "controllers/search_agent"))
@@ -543,10 +544,13 @@ def run_rescue_mission(robot, folder, settings, grid, states, layers, map_file, 
     stop_reason = None
     tick = 0
     dynamic_refinement_enabled = os.environ.get("UAV_DYNAMIC_REFINEMENT") == "1"
-    max_dyn_reqs = int(os.environ.get("UAV_DYNAMIC_REFINEMENT_MAX", "3"))
+    max_dyn_reqs = int(os.environ.get("UAV_DYNAMIC_REFINEMENT_MAX", "4"))
     dyn_req_count = 0
     dyn_ref_history = []
     dyn_requested_centers = []
+    failed_approaches = {}
+    deferred_victims = []
+    defer_counts = {}
     dyn_req_file = folder / "dynamic_refinement_request.json"
     dyn_resp_file = folder / "dynamic_refinement_response.json"
 
@@ -573,7 +577,32 @@ def run_rescue_mission(robot, folder, settings, grid, states, layers, map_file, 
 
     with (rover_dir / "telemetry.jsonl").open("w", encoding="utf-8") as telemetry:
         try:
-            while cargo > 0 and remaining and robot.getTime() < nav_deadline_s:
+            while cargo > 0 and (remaining or deferred_victims) and robot.getTime() < nav_deadline_s:
+                if not remaining and deferred_victims:
+                    # Wait briefly while sampling onboard LiDAR/RGB-D so transient obstacles clear stale_clear_ticks.
+                    clear_until = min(nav_deadline_s, robot.getTime() + 2.0)
+                    while robot.step(period_ms) != -1 and robot.getTime() < clear_until:
+                        for motor in motors:
+                            motor.setVelocity(0.0)
+                        g = np.asarray(gps.getValues(), dtype=float)
+                        rpy = np.asarray(imu.getRollPitchYaw(), dtype=float)
+                        wheels = np.asarray([enc.getValue() for enc in encoders], dtype=float)
+                        pose_xyz, yaw = estimator.update(g, rpy, wheels, dt, grid, layers["ground_z_m"])
+                        layer_ranges = [lidar.getLayerRangeImage(layer) for layer in range(num_layers)]
+                        _, lidar_enu = extract_lidar_obstacles(
+                            layer_ranges, pose_xyz, (rpy[0], rpy[1], yaw),
+                            grid, layers["ground_z_m"], z_bias=estimator.z_bias_m,
+                        )
+                        depth_img = np.asarray(depth_cam.getRangeImage(), dtype=np.float32).reshape(depth_h, depth_w)
+                        _, rgbd_enu, _ = extract_rgbd_obstacles(
+                            depth_img, pose_xyz, (rpy[0], rpy[1], yaw),
+                            grid, layers["ground_z_m"], z_bias=estimator.z_bias_m, fov=depth_fov,
+                        )
+                        onboard_map.update(pose_xyz[:2], lidar_enu, rgbd_enu)
+                        publish_state("CLEARING_TRANSIENT", None)
+                        maybe_record_rover_cams()
+                    remaining.extend(deferred_victims)
+                    deferred_victims.clear()
                 chosen, all_plans = plan_next_victim(
                     grid, states,
                     layers.get("planning_cost") if "max_slope_deg" in settings else None,
@@ -581,6 +610,8 @@ def run_rescue_mission(robot, folder, settings, grid, states, layers, map_file, 
                     remaining, settings["rover_radius_m"],
                     vctp=vctp, planner_mode=planner_mode,
                     exclude_victims_xy=list(known_victims_xy.values()),
+                    extra_fine_blocked=onboard_map.fine_onboard_blocked,
+                    excluded_approaches_by_vid=failed_approaches,
                 )
                 if chosen is None:
                     # If dynamic mid-mission UAV refinement is enabled, check whether an unreachable
@@ -708,13 +739,48 @@ def run_rescue_mission(robot, folder, settings, grid, states, layers, map_file, 
                     settle_time_s=0.4,  # We perform full face-victim + 2.2 s settle right after arrival.
                     goal_tolerance_m=0.28,
                     victim_ignore_xy=victim["mean_enu_m"],
-                    victim_ignore_radius_m=0.80,
+                    victim_ignore_radius_m=0.62,
                     vctp=vctp,
+                    extra_victim_ignore_xy=[xy for k, xy in known_victims_xy.items() if k != vid],
                 )
                 target_xy = np.asarray(victim["mean_enu_m"], dtype=float)
                 leg_start_s = robot.getTime()
                 leg_replans_before = 0
                 arrived_leg = False
+
+                # Align rover heading in place toward departure route (VCTP + obstacle vetted) so we never arc into a victim.
+                route_pts = chosen["route_xy_m"]
+                depart_wp = next(
+                    (pt for pt in route_pts if math.hypot(pt[0] - estimator.xyz[0], pt[1] - estimator.xyz[1]) >= 0.75),
+                    route_pts[-1],
+                )
+                depart_yaw = math.atan2(depart_wp[1] - estimator.xyz[1], depart_wp[0] - estimator.xyz[0])
+                if abs(wrap_angle(depart_yaw - estimator.yaw)) > 0.26:
+                    dep_safe, _ = can_turn_in_place_safely(
+                        estimator.xyz[:2], estimator.yaw, depart_yaw,
+                        onboard_map=onboard_map,
+                        victim_zones_xy=list(known_victims_xy.values()),
+                        vctp=vctp,
+                    )
+                    if dep_safe:
+                        depart_deadline = min(nav_deadline_s, robot.getTime() + 4.0)
+                        while robot.step(period_ms) != -1 and robot.getTime() < depart_deadline:
+                            g = np.asarray(gps.getValues(), dtype=float)
+                            rpy = np.asarray(imu.getRollPitchYaw(), dtype=float)
+                            wheels = np.asarray([enc.getValue() for enc in encoders], dtype=float)
+                            pose_xyz, yaw = estimator.update(g, rpy, wheels, dt, grid, layers["ground_z_m"])
+                            err_dep = wrap_angle(
+                                math.atan2(depart_wp[1] - pose_xyz[1], depart_wp[0] - pose_xyz[0]) - yaw
+                            )
+                            if abs(err_dep) <= 0.15:
+                                break
+                            l_r, r_r = wheel_velocities_rad_s(0.0, float(np.clip(1.6 * err_dep, -0.75, 0.75)))
+                            motors[0].setVelocity(l_r)
+                            motors[1].setVelocity(r_r)
+                            publish_state("DEPART_ALIGN", vid)
+                            maybe_record_rover_cams()
+                        for motor in motors:
+                            motor.setVelocity(0.0)
 
                 while robot.step(period_ms) != -1:
                     now = robot.getTime()
@@ -766,12 +832,17 @@ def run_rescue_mission(robot, folder, settings, grid, states, layers, map_file, 
                         )) + "\n")
                         telemetry.flush()
 
+                    if float(np.linalg.norm(pose_xyz[:2] - target_xy)) <= 1.48 and float(info["dist_to_goal_m"]) <= 0.46:
+                        for motor in motors:
+                            motor.setVelocity(0.0)
+                        arrived_leg = True
+                        break
                     if controller.report.status == "ARRIVED":
                         arrived_leg = True
                         break
                     if controller.report.status == "STOPPED_SAFE":
                         standoff_now = float(np.linalg.norm(pose_xyz[:2] - target_xy))
-                        if standoff_now <= 1.55:
+                        if standoff_now <= 1.62:
                             print(
                                 f"[Map rover] Safe standoff reached ({standoff_now:.2f} m from detected candidate #{vid}); "
                                 f"stopping outside victim footprint to verify & deliver.",
@@ -788,6 +859,7 @@ def run_rescue_mission(robot, folder, settings, grid, states, layers, map_file, 
                             route_length_m=round(chosen["route_length_m"], 3),
                         ))
                         stop_reason = controller.report.reason
+                        print(f"[Map rover] Leg #{vid} stopped safely: {stop_reason}", flush=True)
                         break
                     if now >= nav_deadline_s:
                         overall_status = "TIMEOUT"
@@ -801,6 +873,15 @@ def run_rescue_mission(robot, folder, settings, grid, states, layers, map_file, 
                 if not arrived_leg:
                     if overall_status == "TIMEOUT":
                         break
+                    r_txt = str(stop_reason or "")
+                    if ("OBSTACLE_BLOCKED" in r_txt or "LOCAL" in r_txt or "UNCONFIRMED" in r_txt):
+                        defer_counts[vid] = defer_counts.get(vid, 0) + 1
+                        if float(np.linalg.norm(estimator.xyz[:2] - np.asarray(chosen["approach_xy_m"], dtype=float))) <= 3.0:
+                            failed_approaches.setdefault(vid, []).append(chosen["approach_xy_m"])
+                        if defer_counts[vid] <= 4:
+                            deferred_victims.append(victim)
+                    if remaining or deferred_victims:
+                        stop_reason = None
                     continue
 
                 # Face the detected victim, verify with fresh settled RGB-D frames, and sweep up to 2 safe angles if needed.
@@ -1100,6 +1181,10 @@ def run_rescue_mission(robot, folder, settings, grid, states, layers, map_file, 
                         f"(token={outcome['confirm_token']}, score={best_confirm['rover_score']}, cargo_left={cargo}).",
                         flush=True,
                     )
+                    if deferred_victims:
+                        remaining.extend(deferred_victims)
+                        deferred_victims.clear()
+                        failed_approaches.clear()
                 else:
                     print(
                         f"[Map rover] Unverified candidate #{vid} skipped at t={now:.1f}s "
@@ -1113,6 +1198,7 @@ def run_rescue_mission(robot, folder, settings, grid, states, layers, map_file, 
     delivered_cnt = sum(1 for r in leg_records if r["status"] == "DELIVERED")
     unverified_cnt = sum(1 for r in leg_records if r["status"] == "UNVERIFIED_SKIP")
     out_of_range_cnt = sum(1 for r in leg_records if r["status"] == "CONFIRMED_OUT_OF_DELIVERY_RANGE")
+    expected_total = min(int(initial_cargo), len(victims_doc.get("candidates", [])))
     if overall_status == "COMPLETED" and (unverified_cnt > 0 or out_of_range_cnt > 0) and cargo > 0:
         overall_status = "MISSION_PARTIAL" if delivered_cnt > 0 else "STOPPED_SAFE"
         if stop_reason is None:
@@ -1120,6 +1206,8 @@ def run_rescue_mission(robot, folder, settings, grid, states, layers, map_file, 
                 f"DELIVERY_GATE_INCOMPLETE(unverified={unverified_cnt}, "
                 f"out_of_range={out_of_range_cnt}, cargo_left={cargo})"
             )
+    elif overall_status == "COMPLETED" and stop_reason and delivered_cnt < expected_total:
+        overall_status = "STOPPED_SAFE"
 
     local_policy_stats = experiment.close(overall_status) if experiment else dict(policy="rule")
     status_payload = dict(

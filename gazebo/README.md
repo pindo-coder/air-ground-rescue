@@ -82,6 +82,30 @@ gz sdf -k gazebo/generated/D/search_d.sdf
   ```bash
   ./gazebo/generated/D/run.sh
   ```
+  WSLg 检测到 D3D12 时，场景预览和任务启动都会使用宿主机 GPU，并默认优先选用 NVIDIA 显卡。
+  `Drone RGB` 面板通过 `/drone/rgb_preview` 显示 10 Hz 的俯拍预览。航测继续从独立的 RGB-D 话题按原频率采样。
+
+### 建模变体（Webots 20261123 & 20261128 同步）
+
+先生成 D 的 Webots 源场景，再导出独立的 Gazebo 包（支持多姿态伤员、雾天/低光照、动态横穿障碍、以及 `20261128` 新增的中部沟谷/废墟危险区伤员与随机换装）：
+
+```bash
+.venv/bin/python tools/build_search_worlds.py --case D
+.venv/bin/python tools/export_gazebo_d.py --output gazebo/generated/D-fog \
+  --postures prone side half_buried --weather fog --dynamic-obstacle
+.venv/bin/python tools/export_gazebo_d.py --output gazebo/generated/D-lowlight \
+  --postures supine curled seated --weather lowlight
+.venv/bin/python tools/export_gazebo_d.py --output gazebo/generated/D-central-fog \
+  --central-victims --random-clothing --postures prone side half_buried --weather fog
+gz sdf -k gazebo/generated/D-central-fog/search_d.sdf
+```
+
+`--postures` 按 D 场景的三个伤员顺序应用姿势。少于三个时循环使用，未指定 `--victim-seed`/`--central-victims` 时落点和相对地面的朝向沿用 D 源场景；指定 `--central-victims` / `--victim-zone central` / `--victim-seed <seed>` / `--random-clothing` 时会复用 `tools/run_uav_rescue.py` 的可达性采样并在导出目录生成评测专用的 `truth_override.json`（运行 `gazebo/run_gazebo_mission.py --bundle-dir ...` 时会自动传给 `evaluator_node.py`，建图与车端规划节点零真值泄漏）。
+
+`--dynamic-obstacle` 加入带碰撞体的横穿方块。任务模式下从小车部署时开始以 0.25 m/s 往返，独立预览时按仿真时钟直接开始移动。
+
+`fog` 针对 OGRE2 尚不支持原生 SDF `<scene><fog>` 的限制，组合了阴天无硬阴影漫射光照（关闭平行光 `cast_shadows` 并提高灰白环境光）、重叠式贴地低洼雾与谷地高空薄雾，采用多频 fBm 云絮贴图，设置 `<particle_scatter_ratio>0</particle_scatter_ratio>`，并移除 OGRE2 禁用的 `<color_start>`/`<color_end>` 与易受路径影响的 `<color_range_image>`（也不放置会干扰 `Ogre2DepthCamera` 深度读数的静态半透明雾幕网格）。同时，由于部分 Gazebo Harmonic 8.15.0 环境下的 `Ogre2DepthCamera` 仍可能按默认 `65%` 概率对粒子产生单边偏近散射，`uav_mapper_node.py` / `run_gazebo_mission.py` 内置了 `--depth-denoise auto`（`5×5` 残差门控 `p85` 上分位数航拍深度去噪）：晴天干净帧保持原样跳过，仅当检出密集粒子散射噪点时自动恢复真值地面高程。当前雾效未按实测能见度距离标定；默认导出生成晴天场景。
+同时，`uav_mapper_node.py` 已同步接入**伤员导向 DUCPP 补拍**与 **`fill_fine_free_pinholes` 细图针孔填补**，`rover_nav_node.py` 已同步三仓默认配置（`--max-victims 3`）、0.125 m 细净空 IGHA\*、已服务伤员禁压区与 Batch 1A 安全门控。
 
 ---
 

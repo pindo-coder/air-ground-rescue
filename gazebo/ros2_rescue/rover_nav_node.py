@@ -25,7 +25,7 @@ for rel in ("controllers/uav_mapper", "controllers/uav_map_rover", "controllers/
 from grid_route import direct_line_cells, plan, plan_dual
 from igha_star import plan_igha_star
 from policy_features import encode_rgbd
-from rescue_mission import confirm_victim_onboard, plan_next_victim
+from rescue_mission import VICTIM_NO_RUNOVER_RADIUS_M, confirm_victim_onboard, plan_next_victim
 from route_tracker import (
     OnboardObstacleMap,
     RouteNavigationController,
@@ -148,7 +148,7 @@ class RoverMissionCore:
     def __init__(self, run_dir, mode="navigation", goal_id=None, planner_mode="igha_vctp",
                  local_policy="rule", local_checkpoint=None, local_record=False,
                  local_expert_mix=0.0, local_seed=17, detector_mode="yolo",
-                 max_victims=2, timeout_s=240.0, gps_noise_m=0.04,
+                 max_victims=3, timeout_s=240.0, gps_noise_m=0.04,
                  spherical_origin=None, depth_fov_rad=math.pi / 2.0):
         self.folder = Path(run_dir)
         self.rover_dir = self.folder / "rover"
@@ -222,6 +222,7 @@ class RoverMissionCore:
 
         # Rescue mission state
         self.remaining_victims = []
+        self.known_victims_xy = {}
         self.current_leg = None
         self.completed_legs = []
         self.rescue_events = []
@@ -307,6 +308,7 @@ class RoverMissionCore:
             return
         doc = json.loads(victims_path.read_text(encoding="utf-8"))
         self.remaining_victims = list(doc.get("candidates", []))
+        self.known_victims_xy = {v["id"]: list(v["mean_enu_m"]) for v in self.remaining_victims}
         if not self.remaining_victims:
             self._finish_rescue("STOPPED_SAFE", "NO_AERIAL_VICTIM_CANDIDATES", self.drive_start_s)
             return
@@ -322,6 +324,8 @@ class RoverMissionCore:
             self.grid, self.states, self.planning_cost, rover_xy, rover_yaw,
             self.remaining_victims, self.rover_radius, vctp=self.vctp,
             planner_mode=self.planner_mode,
+            exclude_victims_xy=list(self.known_victims_xy.values()),
+            extra_fine_blocked=self.onboard_map.fine_onboard_blocked,
         )
         if chosen is None:
             status = "MISSION_PARTIAL" if self.completed_legs else "STOPPED_SAFE"
@@ -342,7 +346,10 @@ class RoverMissionCore:
             local_planner=self.experiment,
             settle_time_s=0.4,
             goal_tolerance_m=0.28,
+            victim_ignore_xy=cand["mean_enu_m"],
+            victim_ignore_radius_m=0.62,
             vctp=self.vctp,
+            extra_victim_ignore_xy=[xy for k, xy in self.known_victims_xy.items() if k != cand["id"]],
         )
         _write_json_atomic(
             self.folder / "route.json",
@@ -586,6 +593,13 @@ class RoverMissionCore:
                 f"[ROS2 Rover] Victim #{cand['id']} unverified onboard -> skipped (cargo preserved).",
                 flush=True,
             )
+        self.known_victims_xy[cand["id"]] = list(fused["fused_xy_m"])
+        self.onboard_map.mark_no_runover_zone(
+            fused["fused_xy_m"],
+            radius_m=VICTIM_NO_RUNOVER_RADIUS_M,
+            keep_clear_xy=pose_xyz[:2],
+            keep_clear_radius_m=0.50,
+        )
         _write_json_atomic(self.rover_dir / "events.json", self.rescue_events)
         self._start_next_rescue_leg(pose_xyz[:2], rpy_est[2], now_s)
         return 0.0, 0.0, self.finished
@@ -869,7 +883,7 @@ def main():
     parser.add_argument("--local-expert-mix", type=float, default=0.0)
     parser.add_argument("--local-seed", type=int, default=17)
     parser.add_argument("--detector", default="yolo", choices=("yolo", "surrogate_rgbd"))
-    parser.add_argument("--max-victims", type=int, default=2)
+    parser.add_argument("--max-victims", type=int, default=3)
     parser.add_argument("--timeout-s", type=float, default=240.0)
     parser.add_argument("--gps-noise-m", type=float, default=0.04)
     parser.add_argument("--environment-json", type=Path, default=None)

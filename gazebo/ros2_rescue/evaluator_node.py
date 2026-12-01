@@ -537,7 +537,7 @@ def main():
     parser.add_argument("--world-name", default="search_d")
     parser.add_argument("--obstacles-json", default="")
     parser.add_argument("--truth-override", default="")
-    parser.add_argument("--target-deliveries", type=int, default=2)
+    parser.add_argument("--target-deliveries", type=int, default=3)
     args = parser.parse_args()
     run_ros2_evaluator(args)
 

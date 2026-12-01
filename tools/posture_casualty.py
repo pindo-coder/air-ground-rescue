@@ -219,22 +219,14 @@ def _seated_pieces(shirt_rgb, pants_rgb):
     return pieces
 
 
-def build_posture_casualty_vrml(
-    def_name, name, xy, yaw, elevation, posture="supine",
-    mesh_key="B", shirt_rgb=None, pants_rgb=None,
+def _posture_geometry_and_bbox(
+    posture="supine", mesh_key="B", shirt_rgb=None, pants_rgb=None,
     shirt_def=None, pants_def=None,
 ):
-    """Build a complete Webots Solid node for a casualty in any of the 6 disaster postures."""
     if posture not in ALL_POSTURES:
         raise ValueError(f"Unsupported posture: {posture}")
     shirt_rgb = shirt_rgb or ".19 .29 .44"
     pants_rgb = pants_rgb or ".16 .19 .22"
-    frame = ground_frame(xy[0], xy[1], yaw, elevation)
-    rv = Rotation.from_matrix(frame).as_rotvec()
-    ang = float(np.linalg.norm(rv))
-    rot_aa = [*(rv / ang).tolist(), ang] if ang >= 1e-8 else [0.0, 0.0, 1.0, 0.0]
-    trans_xyz = [float(xy[0]), float(xy[1]), float(elevation(xy[0], xy[1]))]
-
     if posture in ("supine", "prone", "side", "half_buried"):
         mesh_vrml = _recolor_mesh_vrml(
             casualty_render(mesh_key),
@@ -273,6 +265,37 @@ def build_posture_casualty_vrml(
             shirt_def=shirt_def, pants_def=pants_def,
         )
         bbox_pose = "Pose { translation 0.14 0 0.42 children [ Box { size 0.78 0.52 0.84 } ] }"
+    return body_children, bbox_pose
+
+
+def casualty_posture_vrml(def_name, posture, mesh_key="B", shirt_rgb=None, pants_rgb=None):
+    """Build visual and collision geometry in the original casualty's local frame (for Gazebo export)."""
+    body_children, bbox_pose = _posture_geometry_and_bbox(
+        posture=posture, mesh_key=mesh_key, shirt_rgb=shirt_rgb, pants_rgb=pants_rgb,
+    )
+    return (
+        f'DEF {def_name} Solid {{\n'
+        f'  children [\n{body_children}\n  ]\n'
+        f'  boundingObject {bbox_pose}\n'
+        f'}}\n'
+    )
+
+
+def build_posture_casualty_vrml(
+    def_name, name, xy, yaw, elevation, posture="supine",
+    mesh_key="B", shirt_rgb=None, pants_rgb=None,
+    shirt_def=None, pants_def=None,
+):
+    """Build a complete Webots Solid node for a casualty in any of the 6 disaster postures."""
+    body_children, bbox_pose = _posture_geometry_and_bbox(
+        posture=posture, mesh_key=mesh_key, shirt_rgb=shirt_rgb, pants_rgb=pants_rgb,
+        shirt_def=shirt_def, pants_def=pants_def,
+    )
+    frame = ground_frame(xy[0], xy[1], yaw, elevation)
+    rv = Rotation.from_matrix(frame).as_rotvec()
+    ang = float(np.linalg.norm(rv))
+    rot_aa = [*(rv / ang).tolist(), ang] if ang >= 1e-8 else [0.0, 0.0, 1.0, 0.0]
+    trans_xyz = [float(xy[0]), float(xy[1]), float(elevation(xy[0], xy[1]))]
 
     return (
         f'DEF {def_name} Solid {{\n'

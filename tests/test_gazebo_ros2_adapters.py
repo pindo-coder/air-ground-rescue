@@ -1,12 +1,14 @@
 """Unit tests for Gazebo Harmonic + ROS 2 Jazzy sensor adapters, evaluator helpers, and mission prep."""
 
 import csv
+from datetime import timedelta
 import importlib.util
 import json
 import math
 from pathlib import Path
 import struct
 import sys
+from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -24,6 +26,48 @@ HAS_SCIPY = importlib.util.find_spec("scipy") is not None
 
 
 class GazeboMissionHelpersTest(unittest.TestCase):
+    @unittest.skipUnless(HAS_NUMPY, "motion helpers require numpy")
+    def test_crossing_obstacle_waits_for_rover_deployment_and_returns(self):
+        from rescue_d_environment import RescueDEnvironment
+
+        with TemporaryDirectory() as temporary:
+            config = {
+                "routes": [{"model": "crossing", "path": [[-5.2, -18.2], [-5.2, -15.0]],
+                            "speed_mps": .25, "phase_s": 0, "height_m": .54, "ground_offset_m": -.03,
+                            "yaw_rad": 0, "start_on_deployment": True}],
+                "heights": [[0, 0], [0, 0]], "spacing": [100, 100], "origin": [-50, -50],
+                "rover_parking_xyz": [-60, -45, 2],
+            }
+            env = RescueDEnvironment()
+            env.run_dir = Path(temporary)
+            env.config = config
+            env.survey_mission = {"deployment_xy_enu_m": (0, 0)}
+            env.oblique_schedule = None
+            env.last_step = None
+            env.rover_parked = False
+            env.rover_deployed_at_s = None
+            env.world = SimpleNamespace(model_by_name=lambda ecm, name: name)
+            poses = {}
+
+            def model(entity):
+                return SimpleNamespace(set_world_pose_cmd=lambda ecm, pose: poses.update({entity: pose}))
+
+            def step(seconds):
+                env.pre_update(SimpleNamespace(paused=False, sim_time=timedelta(seconds=seconds)), None)
+
+            with patch("rescue_d_environment.Model", model), patch("rescue_d_environment.Pose3d", side_effect=lambda *pose: pose):
+                step(10)
+                self.assertNotIn("crossing", poses)
+                (env.run_dir / "uav_map.npz").touch()
+                step(11)
+                self.assertEqual(poses["crossing"][:2], (-5.2, -18.2))
+                self.assertAlmostEqual(poses["crossing"][2], .24)
+                step(23.8)
+                self.assertAlmostEqual(poses["crossing"][1], -15)
+                step(36.6)
+                self.assertAlmostEqual(poses["crossing"][1], -18.2)
+                self.assertEqual(poses["crossing"][-1], 0)
+
     def test_gazebo_training_episode_summary_uses_rollout_root_and_public_metadata(self):
         from train_gazebo_local_policy import _write_episode_summary
 
@@ -55,6 +99,46 @@ class GazeboMissionHelpersTest(unittest.TestCase):
         pose_history = [(9.9, "old"), (10.0, "at frame"), (10.6, "latest")]
         self.assertEqual(_nearest_sample(pose_history, 10.02, 0.075), (10.0, "at frame"))
         self.assertIsNone(_nearest_sample(pose_history, 10.2, 0.075))
+
+    @unittest.skipUnless(HAS_NUMPY and HAS_SCIPY and importlib.util.find_spec("cv2"),
+                         "Gazebo mapper dependencies required")
+    def test_aerial_depth_denoiser_recovers_particle_scatter_and_preserves_clean_frames(self):
+        import numpy as np
+        from uav_mapper_node import denoise_aerial_depth
+
+        xs = np.arange(64, dtype=np.float32)[None, :]
+        clean = np.broadcast_to(17.0 + 0.015 * xs, (64, 64)).copy()
+        clean[16:36, 16:36] = 13.5
+        clean[2:5, 2:5] = np.nan
+
+        clean_out, clean_applied = denoise_aerial_depth(clean, mode="auto")
+        self.assertFalse(clean_applied)
+        self.assertTrue(np.array_equal(clean_out, clean, equal_nan=True))
+
+        rng = np.random.default_rng(7)
+        valid = np.isfinite(clean)
+        hit = valid & (rng.random(clean.shape) < 0.65)
+        foggy = clean.copy()
+        foggy[hit] = (clean[hit] - rng.uniform(2.5, 9.5, size=int(hit.sum()))).astype(np.float32)
+
+        raw_near_frac = float(np.mean((clean[valid] - foggy[valid]) > 1.0))
+        self.assertGreater(raw_near_frac, 0.55)
+
+        rec, applied = denoise_aerial_depth(foggy, mode="auto")
+        self.assertTrue(applied)
+        self.assertTrue(np.array_equal(np.isnan(rec), np.isnan(clean)))
+        ground_mask = valid.copy()
+        ground_mask[16:36, 16:36] = False
+        self.assertLess(abs(float(np.median(rec[ground_mask]) - np.median(clean[ground_mask]))), 0.05)
+        rec_near_frac = float(np.mean((clean[valid] - rec[valid]) > 1.0))
+        self.assertLess(rec_near_frac, 0.05)
+
+        off_out, off_applied = denoise_aerial_depth(foggy, mode="off")
+        self.assertFalse(off_applied)
+        self.assertTrue(np.array_equal(off_out, foggy, equal_nan=True))
+
+        _, on_applied = denoise_aerial_depth(clean, mode="on")
+        self.assertTrue(on_applied)
 
     @unittest.skipUnless(HAS_NUMPY and HAS_SCIPY and importlib.util.find_spec("cv2"),
                          "Gazebo rover dependencies required")

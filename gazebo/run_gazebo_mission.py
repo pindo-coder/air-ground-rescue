@@ -131,14 +131,20 @@ def main():
     parser.add_argument("--local-expert-mix", type=float, default=0.0)
     parser.add_argument("--local-seed", type=int, default=17)
     parser.add_argument("--detector", default="yolo", choices=("yolo", "surrogate_rgbd"))
-    parser.add_argument("--max-victims", type=int, default=2)
+    parser.add_argument("--max-victims", type=int, default=3)
     parser.add_argument("--obstacle", default="none", choices=("none", "detour", "block"))
     parser.add_argument("--timeout-s", type=float, default=240.0)
     parser.add_argument("--gps-noise-m", type=float, default=0.04)
     parser.add_argument("--bundle-dir", type=Path, default=BUNDLE_DIR)
+    parser.add_argument("--truth-override", type=Path, default=None,
+                        help="Optional evaluator-only truth_override.json (auto-detected from --bundle-dir if present).")
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--headless", action="store_true", help="Run Gazebo server-only (-s -r).")
     parser.add_argument("--record-cameras", action="store_true")
+    parser.add_argument(
+        "--depth-denoise", default="auto", choices=("auto", "on", "off"),
+        help="Aerial depth particle-scatter denoiser mode for UAV mapping (auto, on, off).",
+    )
     parser.add_argument("--gz-partition", default="", help="Optional GZ_PARTITION to isolate concurrent Gazebo instances.")
     parser.add_argument("--python", default=sys.executable, help="Python executable for ROS 2 nodes.")
     args = parser.parse_args()
@@ -185,6 +191,7 @@ def main():
                 "--flight-end", str(flight_end_s),
                 "--gps-noise-m", str(args.gps_noise_m),
                 "--environment-json", str(env_json),
+                "--depth-denoise", args.depth_denoise,
             ]
             if args.mode == "rescue":
                 mapper_cmd.extend(["--detector", args.detector])
@@ -208,6 +215,12 @@ def main():
         ]
         if obstacles_path:
             eval_cmd.extend(["--obstacles-json", str(obstacles_path)])
+        truth_override = args.truth_override or (
+            (args.bundle_dir / "truth_override.json")
+            if (args.bundle_dir / "truth_override.json").is_file() else None
+        )
+        if truth_override is not None:
+            eval_cmd.extend(["--truth-override", str(truth_override)])
         eval_proc = subprocess.Popen(eval_cmd, env=env)
         procs.append(eval_proc)
 

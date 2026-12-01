@@ -418,6 +418,86 @@ class TestUavRescue(unittest.TestCase):
         )
         self.assertIsNone(reapp_blocked)
 
+    def test_central_victim_sampling_and_narrow_corridor_igha(self):
+        tools_dir = str(ROOT / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        eval_dir = str(ROOT / "evaluation")
+        if eval_dir not in sys.path:
+            sys.path.insert(0, eval_dir)
+        if not (ROOT / "evaluation/search/D.json").is_file():
+            self.skipTest("D.json not built")
+        import json
+        from igha_star import plan_igha_star
+        from run_uav_rescue import sample_random_victims_d
+
+        cfg = json.loads((ROOT / "config/scenes/uav_mapping_full_D.json").read_text(encoding="utf-8"))
+        victims, _ = sample_random_victims_d(cfg, seed=5, count=3, random_clothing=True, victim_zone="central")
+        self.assertEqual(len(victims), 3)
+        for v in victims:
+            self.assertGreaterEqual(v["xy"][0], -4.0)
+            self.assertLessEqual(v["xy"][0], 4.0)
+            self.assertGreaterEqual(v["xy"][1], -6.5)
+            self.assertLessEqual(v["xy"][1], 3.0)
+        for i in range(len(victims)):
+            for j in range(i + 1, len(victims)):
+                self.assertGreaterEqual(math.dist(victims[i]["xy"], victims[j]["xy"]), 3.6)
+
+        # Build a 1.0 m staircase gap (2 rows overlap -> coarse center_mask < 0.15 m seals it, fine IGHA* passes).
+        grid = Grid(origin=np.array([0.0, 0.0]), resolution=0.5, shape=(24, 24))
+        states = np.full(grid.shape, FREE, dtype=np.int8)
+        states[:, 10:14] = BLOCKED
+        states[8:11, 10:12] = FREE
+        states[9:12, 12:14] = FREE
+        fine_grid = Grid(origin=grid.origin, resolution=0.125, shape=(grid.shape[0] * 4, grid.shape[1] * 4))
+        fine_z = np.zeros(fine_grid.shape, dtype=float)
+        vctp = VctpChecker(FineTerrainSurface(fine_grid, fine_z, grid, states))
+        res = plan_igha_star(grid, states, vctp, start_xy=(2.25, 4.75), goal_xy=(8.75, 5.25), rover_radius_m=0.40)
+        self.assertEqual(res["status"], "PLANNED")
+        self.assertEqual(res["vctp"]["fail_count"], 0)
+
+        # Verify fine onboard obstacle overlay + excluded approach avoidance in select_victim_approach_point.
+        cost = np.ones(grid.shape, dtype=float)
+        base_plan = select_victim_approach_point(
+            grid, states, cost, start_xy=(2.25, 4.75), victim_xy=(4.25, 4.75),
+            rover_radius_m=0.35, vctp=vctp, planner_mode="igha_vctp",
+        )
+        self.assertEqual(base_plan["status"], "PLANNED")
+        first_approach = base_plan["approach_xy_m"]
+        extra_fine = np.zeros(fine_grid.shape, dtype=bool)
+        r0, c0 = fine_grid.cell(first_approach)
+        extra_fine[max(0, r0 - 1):r0 + 2, max(0, c0 - 1):c0 + 2] = True
+        alt_plan = select_victim_approach_point(
+            grid, states, cost, start_xy=(2.25, 4.75), victim_xy=(4.25, 4.75),
+            rover_radius_m=0.35, vctp=vctp, planner_mode="igha_vctp",
+            extra_fine_blocked=extra_fine, excluded_approaches=[first_approach],
+        )
+        self.assertEqual(alt_plan["status"], "PLANNED")
+        self.assertGreaterEqual(math.dist(alt_plan["approach_xy_m"], first_approach), 0.85)
+
+        # Verify bottleneck-aware plan_next_victim skips mouth victim when its zone corks off the corridor.
+        from rescue_mission import plan_next_victim
+        tgrid = Grid(origin=np.array([0.0, 0.0]), resolution=0.5, shape=(24, 24))
+        tstates = np.full(tgrid.shape, BLOCKED, dtype=np.int8)
+        tstates[10:15, 2:20] = FREE
+        tstates[10, 10:13] = BLOCKED
+        tstates[14, 10:13] = BLOCKED
+        tfine = Grid(origin=tgrid.origin, resolution=0.125, shape=(tgrid.shape[0] * 4, tgrid.shape[1] * 4))
+        textra = np.zeros(tfine.shape, dtype=bool)
+        textra[44:45, 40:52] = True  # y=5.50..5.625 blocked in throat cols 10..12 -> 0.875m clear below row 13
+        tvctp = VctpChecker(FineTerrainSurface(tfine, np.zeros(tfine.shape), tgrid, tstates))
+        tcost = np.ones(tgrid.shape, dtype=float)
+        v_mouth = dict(id=1, mean_enu_m=[5.25, 6.86])
+        v_deep = dict(id=2, mean_enu_m=[8.75, 6.50])
+        chosen_first, _ = plan_next_victim(
+            tgrid, tstates, tcost, rover_xy=[1.75, 6.25], rover_yaw=0.0,
+            remaining_victims=[v_mouth, v_deep], rover_radius_m=0.35,
+            vctp=tvctp, planner_mode="igha_vctp", extra_fine_blocked=textra,
+            excluded_approaches_by_vid={1: [[6.25, 6.25]]},
+        )
+        self.assertIsNotNone(chosen_first)
+        self.assertEqual(chosen_first["victim_candidate"]["id"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

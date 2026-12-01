@@ -9,8 +9,8 @@ import heapq
 import math
 
 import numpy as np
+from scipy.ndimage import distance_transform_edt
 
-from grid_route import center_mask
 from survey_map import FREE, NEIGHBORS, Grid
 from vctp import VctpChecker
 
@@ -31,19 +31,52 @@ def _bin_to_yaw(hbin):
     return _wrap((hbin % N_HEADINGS) * HEADING_STEP_RAD)
 
 
-def _build_holonomic_heuristic(coarse_grid, coarse_usable, goal_xy, xy_step=0.25):
-    """Backward 8-connected Dijkstra on a 0.25 m grid for informed hybrid search."""
-    subdiv = max(1, int(round(coarse_grid.resolution / xy_step)))
-    h_grid = Grid(
-        coarse_grid.origin,
-        coarse_grid.resolution / subdiv,
-        (coarse_grid.shape[0] * subdiv, coarse_grid.shape[1] * subdiv),
-    )
-    usable = np.repeat(np.repeat(coarse_usable, subdiv, axis=0), subdiv, axis=1)
+def fine_clearance_mask(coarse_grid, states, rover_radius_m, subdiv=4, extra_fine_blocked=None):
+    """Compute exact 0.125 m sub-cell Euclidean clearance inside confirmed FREE coarse cells."""
+    fine_shape = (coarse_grid.shape[0] * subdiv, coarse_grid.shape[1] * subdiv)
+    fine_grid = Grid(coarse_grid.origin, coarse_grid.resolution / float(subdiv), fine_shape)
+    fine_open = np.repeat(np.repeat(np.asarray(states, dtype=np.int8) == FREE, subdiv, axis=0), subdiv, axis=1)
+    if extra_fine_blocked is not None:
+        extra = np.asarray(extra_fine_blocked, dtype=bool)
+        if extra.shape == fine_shape:
+            fine_open = fine_open & (~extra)
+    eff_radius = min(float(rover_radius_m), 0.37)
+    fine_clear = fine_grid.resolution * (distance_transform_edt(np.pad(fine_open, 1))[1:-1, 1:-1] - math.sqrt(0.5))
+    return fine_grid, (fine_open & (fine_clear >= eff_radius))
+
+
+def _build_holonomic_heuristic(fine_usable, coarse_grid, goal_xy):
+    """Backward 8-connected Dijkstra on a 0.25 m grid pooled from the fine clearance mask."""
+    h_rows = coarse_grid.shape[0] * 2
+    h_cols = coarse_grid.shape[1] * 2
+    if fine_usable.shape[0] >= h_rows and fine_usable.shape[1] >= h_cols and fine_usable.shape[0] % h_rows == 0 and fine_usable.shape[1] % h_cols == 0:
+        sr = fine_usable.shape[0] // h_rows
+        sc = fine_usable.shape[1] // h_cols
+        h_usable = fine_usable.reshape(h_rows, sr, h_cols, sc).any(axis=(1, 3))
+        h_grid = Grid(coarse_grid.origin, coarse_grid.resolution / 2.0, h_usable.shape)
+    else:
+        h_usable = np.asarray(fine_usable, dtype=bool)
+        h_grid = Grid(
+            coarse_grid.origin,
+            coarse_grid.resolution * (coarse_grid.shape[0] / float(h_usable.shape[0])),
+            h_usable.shape,
+        )
     goal_cell = h_grid.cell(goal_xy)
     dist_map = np.full(h_grid.shape, math.inf, dtype=float)
-    if not h_grid.contains(goal_cell) or not usable[goal_cell]:
-        return h_grid, usable, dist_map
+    if not h_grid.contains(goal_cell) or not h_usable[goal_cell]:
+        best_cell = None
+        best_dist = math.inf
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                cand = (goal_cell[0] + dr, goal_cell[1] + dc)
+                if h_grid.contains(cand) and h_usable[cand]:
+                    d = math.dist(h_grid.center(cand), goal_xy)
+                    if d < best_dist:
+                        best_dist = d
+                        best_cell = cand
+        if best_cell is None:
+            return h_grid, h_usable, dist_map
+        goal_cell = best_cell
 
     moves = (*NEIGHBORS, (-1, -1), (-1, 1), (1, -1), (1, 1))
     dist_map[goal_cell] = 0.0
@@ -54,13 +87,13 @@ def _build_holonomic_heuristic(coarse_grid, coarse_usable, goal_xy, xy_step=0.25
             continue
         for dr, dc in moves:
             nxt = (cell[0] + dr, cell[1] + dc)
-            if not h_grid.contains(nxt) or not usable[nxt]:
+            if not h_grid.contains(nxt) or not h_usable[nxt]:
                 continue
             nd = d + h_grid.resolution * math.hypot(dr, dc)
             if nd < dist_map[nxt]:
                 dist_map[nxt] = nd
                 heapq.heappush(queue, (nd, nxt))
-    return h_grid, usable, dist_map
+    return h_grid, h_usable, dist_map
 
 
 # Skid-steer motion primitives: (name, arc_length_m, delta_heading_bins, cost_multiplier)
@@ -70,50 +103,47 @@ PRIMITIVES = (
     ("forward", 0.55, -1, 1.03),
     ("forward", 0.55, 2, 1.10),
     ("forward", 0.55, -2, 1.10),
+    ("forward", 0.28, 0, 1.04),
+    ("forward", 0.28, 1, 1.07),
+    ("forward", 0.28, -1, 1.07),
     ("turn", 0.00, 1, 0.22),
     ("turn", 0.00, -1, 0.22),
     ("turn", 0.00, 2, 0.36),
     ("turn", 0.00, -2, 0.36),
-    ("reverse", -0.50, 0, 1.65),
-    ("reverse", -0.50, 1, 1.75),
-    ("reverse", -0.50, -1, 1.75),
+    ("reverse", -0.38, 0, 1.65),
+    ("reverse", -0.38, 1, 1.75),
+    ("reverse", -0.38, -1, 1.75),
 )
 
 
 def plan_igha_star(coarse_grid, states, vctp: VctpChecker, start_xy, goal_xy,
                    rover_radius_m, start_yaw=0.0, goal_yaw=None,
-                   goal_tol_m=0.45, max_expansions=15000, heuristic_weight=1.55,
+                   goal_tol_m=0.45, max_expansions=35000, heuristic_weight=1.55,
                    fine_usable_mask=None, fine_grid=None, allow_reverse=True,
-                   allow_start_recovery=True):
+                   allow_start_recovery=True, extra_fine_blocked=None):
     """Plan a VCTP-verified heading-aware route with skid-steer motion primitives."""
     start_xy = np.asarray(start_xy, dtype=float)
     goal_xy = np.asarray(goal_xy, dtype=float)
 
-    use_fine_corridor = fine_usable_mask is not None and fine_grid is not None
-    if use_fine_corridor:
-        # Reduce fine usable mask to coarse grid via block-any so 0.125 m corridors around
-        # onboard obstacles are never choked by 0.5 m inflation, while every dense step is
-        # checked directly against fine_usable_mask.
-        sub_r = max(1, fine_usable_mask.shape[0] // coarse_grid.shape[0])
-        sub_c = max(1, fine_usable_mask.shape[1] // coarse_grid.shape[1])
-        trimmed = fine_usable_mask[:coarse_grid.shape[0] * sub_r, :coarse_grid.shape[1] * sub_c]
-        corridor_usable = trimmed.reshape(
-            coarse_grid.shape[0], sub_r, coarse_grid.shape[1], sub_c
-        ).any(axis=(1, 3))
+    if fine_usable_mask is not None and fine_grid is not None:
+        eff_fine_mask = np.asarray(fine_usable_mask, dtype=bool)
+        if extra_fine_blocked is not None:
+            extra = np.asarray(extra_fine_blocked, dtype=bool)
+            if extra.shape == eff_fine_mask.shape:
+                eff_fine_mask = eff_fine_mask & (~extra)
+        eff_fine_grid = fine_grid
     else:
-        # Preserve the full rover_radius_m corridor clearance from UAV BLOCKED/UNKNOWN edges
-        # so the rover never hugs overhanging brush/tree borders while VCTP checks fine terrain inside.
-        corridor_usable = center_mask(coarse_grid, states, rover_radius_m)
+        # Preserve sub-cell corridor clearance on the 0.125 m fine grid while VCTP checks fine terrain inside.
+        eff_fine_grid, eff_fine_mask = fine_clearance_mask(
+            coarse_grid, states, rover_radius_m, subdiv=4, extra_fine_blocked=extra_fine_blocked,
+        )
 
-    # Hybrid A* discretization: 0.50 m x 0.50 m x 22.5 deg bins storing continuous (x, y, yaw).
-    h_grid, h_usable, h_dist = _build_holonomic_heuristic(coarse_grid, corridor_usable, goal_xy, xy_step=0.50)
+    # Hybrid A* discretization: 0.25 m x 0.25 m x 22.5 deg bins storing continuous (x, y, yaw).
+    h_grid, h_usable, h_dist = _build_holonomic_heuristic(eff_fine_mask, coarse_grid, goal_xy)
 
     def _point_in_corridor(px, py):
-        if use_fine_corridor:
-            fc = fine_grid.cell((px, py))
-            return fine_grid.contains(fc) and bool(fine_usable_mask[fc])
-        sc = h_grid.cell((px, py))
-        return h_grid.contains(sc) and bool(h_usable[sc])
+        fc = eff_fine_grid.cell((px, py))
+        return eff_fine_grid.contains(fc) and bool(eff_fine_mask[fc])
 
     active_primitives = PRIMITIVES if allow_reverse else tuple(p for p in PRIMITIVES if p[0] != "reverse")
 
