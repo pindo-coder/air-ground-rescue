@@ -164,6 +164,22 @@ def _terminate_procs(procs):
                 pass
 
 
+def _wait_for_phase(process, gazebo_process, bridge_process):
+    """Fail and clean up if the simulator can no longer advance a ROS phase."""
+    while True:
+        try:
+            returncode = process.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            for name, dependency in (("Gazebo", gazebo_process), ("ROS bridge", bridge_process)):
+                code = dependency.poll()
+                if code is not None:
+                    raise RuntimeError(f"{name} exited with code {code} while {process.args[1]} was running")
+        else:
+            if returncode:
+                raise subprocess.CalledProcessError(returncode, process.args)
+            return
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", default="D", choices=("A", "B", "C", "D", "smoke"),
@@ -251,7 +267,9 @@ def main():
             if args.record_cameras:
                 mapper_cmd.append("--record-fpv")
             print(f"[Gazebo Mission] Phase 1 (UAV mapping): {' '.join(mapper_cmd)}", flush=True)
-            subprocess.run(mapper_cmd, env=env, check=True)
+            mapper_proc = subprocess.Popen(mapper_cmd, env=env)
+            procs.append(mapper_proc)
+            _wait_for_phase(mapper_proc, gz_proc, bridge_proc)
             if args.mode == "mapping":
                 print(f"[Gazebo Mission] Mapping complete: {run_dir / 'uav_map.npz'}", flush=True)
                 return
@@ -303,7 +321,9 @@ def main():
             rover_cmd.append("--record-cameras")
 
         print(f"[Gazebo Mission] Phase 2 (Rover {args.mode}): {' '.join(rover_cmd)}", flush=True)
-        subprocess.run(rover_cmd, env=env, check=True)
+        rover_proc = subprocess.Popen(rover_cmd, env=env)
+        procs.append(rover_proc)
+        _wait_for_phase(rover_proc, gz_proc, bridge_proc)
         eval_proc.wait(timeout=30)
 
         summary_path = run_dir / "evaluation" / "summary.json"

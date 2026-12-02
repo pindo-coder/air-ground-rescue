@@ -7,6 +7,7 @@ artifacts (`uav_map.npz`, `aerial_victims.json`). Zero access to simulator groun
 """
 
 import argparse
+from collections import deque
 import json
 import math
 from pathlib import Path
@@ -25,7 +26,17 @@ for rel in ("controllers/uav_mapper", "controllers/uav_map_rover", "controllers/
 from grid_route import direct_line_cells, plan, plan_dual
 from igha_star import plan_igha_star
 from policy_features import encode_rgbd
-from rescue_mission import VICTIM_NO_RUNOVER_RADIUS_M, confirm_victim_onboard, plan_next_victim
+from rescue_mission import (
+    VICTIM_NO_RUNOVER_RADIUS_M,
+    can_turn_in_place_safely,
+    confirm_victim_onboard,
+    evaluate_delivery_distance_margin,
+    parse_confirm_sweep_angles_deg,
+    plan_closer_delivery_reapproach,
+    plan_local_observation_approach,
+    plan_next_victim,
+    select_victim_approach_point,
+)
 from route_tracker import (
     OnboardObstacleMap,
     RouteNavigationController,
@@ -48,6 +59,60 @@ from sensor_adapters import (
 )
 from survey_map import load_prior
 from vctp import FineTerrainSurface, VctpChecker
+
+
+def _nearest_sample(history, target_s, tolerance_s):
+    """Find nearest timestamped tuple `(stamp_s, ...)` within `tolerance_s` (mirrors uav_mapper_node)."""
+    sample = min(history, key=lambda item: abs(item[0] - target_s), default=None)
+    if sample is not None and abs(sample[0] - target_s) <= tolerance_s:
+        return sample
+    return None
+
+
+def pair_synced_rgbd_and_pose(rgb_history, depth_history, pose_history,
+                              max_sync_skew_s=0.15, max_pose_skew_s=0.15,
+                              min_rgb_stamp_s=None, min_depth_stamp_s=None):
+    """Pair newest unused synchronized RGB+Depth frames and look up pose at RGB capture time."""
+    if not rgb_history or not depth_history:
+        return None
+    avail_depth = [
+        item for item in depth_history
+        if min_depth_stamp_s is None or item[0] > float(min_depth_stamp_s) + 1e-4
+    ]
+    if not avail_depth:
+        return None
+    for rgb_stamp, bgr in reversed(rgb_history):
+        if min_rgb_stamp_s is not None and rgb_stamp <= float(min_rgb_stamp_s) + 1e-4:
+            continue
+        depth_match = _nearest_sample(avail_depth, rgb_stamp, max_sync_skew_s)
+        if depth_match is None:
+            continue
+        depth_stamp, depth = depth_match
+        pose_match = _nearest_sample(pose_history, rgb_stamp, max_pose_skew_s)
+        if pose_match is None:
+            continue
+        _, pose_xyz, pose_rpy = pose_match
+        return bgr, float(rgb_stamp), depth, float(depth_stamp), pose_xyz, pose_rpy
+    return None
+
+
+def _consistent_hit_cluster(hits, max_dist_m=0.55):
+    """Return `(max_consistent_count, best_res)` among onboard detections within `max_dist_m`."""
+    if not hits:
+        return 0, None
+    best_cluster = []
+    best_score = -1.0
+    for anchor_xy, _ in hits:
+        cluster = [
+            res for xy, res in hits
+            if float(np.linalg.norm(xy - anchor_xy)) <= float(max_dist_m)
+        ]
+        top_score = max(float(r.get("rover_score") or 0.0) for r in cluster)
+        if len(cluster) > len(best_cluster) or (len(cluster) == len(best_cluster) and top_score > best_score):
+            best_cluster = cluster
+            best_score = top_score
+    best_res = max(best_cluster, key=lambda r: float(r.get("rover_score") or 0.0))
+    return len(best_cluster), best_res
 
 
 def _write_json_atomic(path, payload):
@@ -165,6 +230,7 @@ class RoverMissionCore:
         self.max_victims = int(max_victims)
         self.timeout_s = float(timeout_s)
         self.depth_fov = float(depth_fov_rad)
+        self.delivery_position_margin_m = max(0.10, 2.5 * float(gps_noise_m))
 
         origin = spherical_origin or {}
         self.navsat = NavSatToEnu(
@@ -180,7 +246,11 @@ class RoverMissionCore:
         map_file = self.folder / "uav_map.npz"
         self.grid, self.states = load_prior(map_file)
         with np.load(map_file, allow_pickle=False) as data:
-            self.layers = {name: data[name] for name in ("ground_z_m", "slope_deg", "planning_cost")}
+            self.layers = {
+                name: data[name]
+                for name in ("ground_z_m", "slope_deg", "planning_cost", "surface_z_m")
+                if name in data
+            }
         self.fine_surface = FineTerrainSurface.from_uav_map(map_file)
         self.vctp = VctpChecker(self.fine_surface)
         self.terrain_aware = "max_slope_deg" in self.settings
@@ -213,6 +283,7 @@ class RoverMissionCore:
         self.estimator = None
         self.onboard_map = None
         self.controller = None
+        self.before_replan = None
         self.initialized = False
         self.finished = False
         self.drive_start_s = None
@@ -223,15 +294,32 @@ class RoverMissionCore:
         # Rescue mission state
         self.remaining_victims = []
         self.known_victims_xy = {}
+        self.retried_approach_vids = set()
+        self.confirm_reapproach_counts = {}
+        self.reapproached_delivery_vids = set()
+        self.deferred_victims = {}
+        self.excluded_approaches_by_vid = {}
         self.current_leg = None
         self.completed_legs = []
         self.rescue_events = []
         self.confirm_phase = None  # None | "turn" | "settle"
+        self.confirm_sweep_offsets_deg = [0.0] + parse_confirm_sweep_angles_deg(max_sweeps=2)
+        self.confirm_sweep_idx = 0
         self.confirm_turn_elapsed_s = 0.0
+        self.confirm_turn_blocked = False
         self.confirm_settle_s = 0.0
         self.confirm_settle_elapsed_s = 0.0
         self.confirm_frames = 0
+        self.confirm_hits = []
+        self.confirm_hit_count = 0
+        self.confirm_min_hits = 2
+        self.confirm_interframe_max_dist_m = 0.55
+        self.confirm_last_rgb_stamp = None
+        self.confirm_last_depth_stamp = None
+        self.confirm_last_reject = None
         self.confirm_best = None
+        self.depart_align_wp = None
+        self.depart_align_elapsed_s = 0.0
         self.tick = 0
 
     def initialize(self, now_s, init_gps_enu, init_rpy):
@@ -296,6 +384,7 @@ class RoverMissionCore:
             initial_route_xy=selected["route_xy_m"],
             goal_xy=selected["goal_xy_m"],
             local_planner=self.experiment,
+            before_replan=self.before_replan,
         )
         print(
             f"[ROS2 Rover] Planned goal '{selected['id']}' ({selected['route_length_m']:.2f} m, "
@@ -317,8 +406,16 @@ class RoverMissionCore:
         self._start_next_rescue_leg(start_xyz[:2], start_yaw, self.drive_start_s)
 
     def _start_next_rescue_leg(self, rover_xy, rover_yaw, now_s):
+        # A successful delivery changes the departure side of a blocked approach.
+        for vid, (victim, completed_at_abort) in list(self.deferred_victims.items()):
+            if len(self.completed_legs) > completed_at_abort:
+                self.remaining_victims.append(victim)
+                self.deferred_victims[vid] = (victim, self.max_victims)
+                self.retried_approach_vids.discard(vid)
+                self.confirm_reapproach_counts.pop(vid, None)
         if len(self.completed_legs) >= self.max_victims or not self.remaining_victims:
-            status = "MISSION_SUCCESS" if self.completed_legs else "STOPPED_SAFE"
+            status = ("MISSION_SUCCESS" if len(self.completed_legs) >= self.max_victims
+                      else "MISSION_PARTIAL" if self.completed_legs else "STOPPED_SAFE")
             self._finish_rescue(status, "ALL_ASSIGNED_VICTIMS_PROCESSED", now_s)
             return
 
@@ -328,6 +425,9 @@ class RoverMissionCore:
             planner_mode=self.planner_mode,
             exclude_victims_xy=list(self.known_victims_xy.values()),
             extra_fine_blocked=self.onboard_map.fine_onboard_blocked,
+            excluded_approaches_by_vid=self.excluded_approaches_by_vid,
+            surface_z_m=self.layers.get("surface_z_m"),
+            allow_reverse=False,
         )
         if chosen is None:
             status = "MISSION_PARTIAL" if self.completed_legs else "STOPPED_SAFE"
@@ -336,24 +436,70 @@ class RoverMissionCore:
 
         cand = chosen["victim_candidate"]
         self.remaining_victims = [v for v in self.remaining_victims if v["id"] != cand["id"]]
+        self._activate_rescue_leg(chosen, all_plans, rover_xy, rover_yaw)
+
+    def _defer_active_victim(self):
+        cand = self.current_leg["victim_candidate"]
+        vid = cand["id"]
+        if vid not in self.deferred_victims:
+            self.deferred_victims[vid] = (cand, len(self.completed_legs))
+            self.excluded_approaches_by_vid.setdefault(vid, []).append(
+                list(self.current_leg["approach_xy_m"])
+            )
+
+    def _activate_rescue_leg(self, chosen, all_plans, rover_xy, rover_yaw):
+        cand = chosen["victim_candidate"]
         self.current_leg = chosen
         self.confirm_phase = None
+        self.confirm_sweep_idx = 0
         self.confirm_turn_elapsed_s = 0.0
+        self.confirm_turn_blocked = False
         self.confirm_settle_s = 0.0
         self.confirm_settle_elapsed_s = 0.0
         self.confirm_frames = 0
+        self.confirm_hits = []
+        self.confirm_hit_count = 0
+        self.confirm_last_rgb_stamp = None
+        self.confirm_last_depth_stamp = None
+        self.confirm_last_reject = None
         self.confirm_best = None
+        self.depart_align_wp = None
+        self.depart_align_elapsed_s = 0.0
+        sunken = bool(chosen.get("sunken_target"))
+        route_pts = np.asarray(chosen["route_xy_m"], dtype=float)
+        if len(route_pts) >= 2:
+            depart_wp = next(
+                (pt for pt in route_pts[1:] if float(np.linalg.norm(pt - rover_xy)) >= (0.30 if sunken else 0.55)),
+                route_pts[-1],
+            )
+            depart_yaw = math.atan2(depart_wp[1] - rover_xy[1], depart_wp[0] - rover_xy[0])
+            if abs(wrap_angle(depart_yaw - rover_yaw)) > 0.26:
+                dep_safe, _ = can_turn_in_place_safely(
+                    rover_xy, rover_yaw, depart_yaw,
+                    onboard_map=self.onboard_map,
+                    victim_zones_xy=list(self.known_victims_xy.values()),
+                    vctp=self.vctp,
+                )
+                if dep_safe:
+                    self.depart_align_wp = np.asarray(depart_wp, dtype=float)
+        # Keep live LiDAR/RGB-D obstacle avoidance 100% ACTIVE on all OTHER victims
+        # (do NOT pass extra_victim_ignore_xy) so the rover never brushes past another lying victim.
+        leg_goal_tol = 0.20 if sunken else 0.28
+        if self.experiment is not None:
+            self.experiment.expert.goal_tolerance_m = leg_goal_tol
         self.controller = RouteNavigationController(
             onboard_map=self.onboard_map,
             initial_route_xy=chosen["route_xy_m"],
             goal_xy=chosen["approach_xy_m"],
             local_planner=self.experiment,
             settle_time_s=0.4,
-            goal_tolerance_m=0.28,
+            goal_tolerance_m=leg_goal_tol,
+            lookahead_m=0.32 if sunken else 0.80,
             victim_ignore_xy=cand["mean_enu_m"],
             victim_ignore_radius_m=0.62,
             vctp=self.vctp,
-            extra_victim_ignore_xy=[xy for k, xy in self.known_victims_xy.items() if k != cand["id"]],
+            extra_victim_ignore_xy=None,
+            before_replan=self.before_replan,
         )
         _write_json_atomic(
             self.folder / "route.json",
@@ -375,7 +521,8 @@ class RoverMissionCore:
         )
 
     def step(self, now_s, dt, gps_enu, rpy, wheel_rad, lidar_xyz=None, lidar_scan=None,
-             bgr=None, depth=None):
+             bgr=None, depth=None, rgb_stamp_s=None, depth_stamp_s=None,
+             rgb_pose_xyz=None, rgb_rpy=None):
         """Run one 10 Hz perception + control tick; returns (v_cmd, w_cmd, finished)."""
         if self.finished:
             return 0.0, 0.0, True
@@ -423,9 +570,40 @@ class RoverMissionCore:
                 self._finish_navigation("TIMEOUT", "NAVIGATION_TIMEOUT", now_s)
             return 0.0, 0.0, True
 
+        live_obs_parts = [arr for arr in (lidar_enu, rgbd_enu) if arr is not None and len(arr) > 0]
+        live_obs_enu = np.vstack(live_obs_parts) if live_obs_parts else np.empty((0, 2), dtype=float)
+
         # Rescue confirmation & supply delivery phase once arrived at victim standoff.
         if self.mode == "rescue" and self.confirm_phase is not None:
-            return self._step_rescue_confirm(now_s, dt, pose_xyz, rpy_est, bgr, depth)
+            return self._step_rescue_confirm(
+                now_s, dt, pose_xyz, rpy_est, bgr, depth,
+                live_obs_enu=live_obs_enu,
+                rgb_stamp_s=rgb_stamp_s, depth_stamp_s=depth_stamp_s,
+                rgb_pose_xyz=rgb_pose_xyz, rgb_rpy=rgb_rpy,
+            )
+
+        # Safe in-place departure heading alignment (mirrors Webots DEPART_ALIGN) with live obstacle sweep check.
+        if self.mode == "rescue" and self.depart_align_wp is not None:
+            self.depart_align_elapsed_s += dt
+            depart_yaw = math.atan2(
+                self.depart_align_wp[1] - pose_xyz[1],
+                self.depart_align_wp[0] - pose_xyz[0],
+            )
+            err_dep = wrap_angle(depart_yaw - yaw)
+            if abs(err_dep) <= 0.15 or self.depart_align_elapsed_s >= 4.0:
+                self.depart_align_wp = None
+                return 0.0, 0.0, False
+            dep_safe, _ = can_turn_in_place_safely(
+                pose_xyz[:2], yaw, depart_yaw,
+                onboard_map=self.onboard_map,
+                obstacles_enu=live_obs_enu,
+                victim_zones_xy=list(self.known_victims_xy.values()),
+                vctp=self.vctp,
+            )
+            if not dep_safe:
+                self.depart_align_wp = None
+                return 0.0, 0.0, False
+            return 0.0, float(np.clip(1.6 * err_dep, -0.75, 0.75)), False
 
         rgbd_frame = None
         if self.experiment is not None and bgr is not None and depth is not None:
@@ -463,25 +641,86 @@ class RoverMissionCore:
                 rgbd_obs=int(len(rgbd_body)),
             )) + "\n")
 
-        # Rescue proximity stop: if close to victim (< 1.55 m) and controller paused or arrived, start confirmation.
+        # An observation route needs its audited camera view. A stop earlier
+        # on that route goes through the normal safe retry instead.
         if self.mode == "rescue" and self.current_leg is not None:
             victim_xy = np.asarray(self.current_leg["victim_xy_m"], dtype=float)
             dist_victim = float(np.linalg.norm(pose_xyz[:2] - victim_xy))
             if self.controller.report.status == "ARRIVED" or (
-                dist_victim <= 1.55 and self.controller.report.status in ("STOPPED_SAFE", "BLOCKED")
+                self.current_leg.get("planner") != "astar_aligned_approach"
+                and dist_victim <= 1.55
+                and self.controller.report.status in ("STOPPED_SAFE", "BLOCKED")
             ):
-                self.confirm_phase = "turn"
+                use_recent_confirmation = (
+                    self.controller.report.status == "ARRIVED"
+                    and self.current_leg.get("delivery_confirmation") is not None
+                )
+                self.confirm_phase = "settle" if use_recent_confirmation else "turn"
+                self.confirm_sweep_idx = 0
                 self.confirm_turn_elapsed_s = 0.0
+                self.confirm_turn_blocked = False
                 self.confirm_settle_s = 0.0
                 self.confirm_settle_elapsed_s = 0.0
+                self.confirm_hits = []
+                self.confirm_hit_count = 0
+                self.confirm_last_rgb_stamp = None
+                self.confirm_last_depth_stamp = None
+                self.confirm_last_reject = None
+                self.confirm_best = None
                 return 0.0, 0.0, False
             if self.controller.report.status in ("STOPPED_SAFE", "FAILED"):
+                cand = self.current_leg["victim_candidate"]
+                vid = cand["id"]
+                if dist_victim <= 3.5 and vid not in self.retried_approach_vids:
+                    self.retried_approach_vids.add(vid)
+                    self.excluded_approaches_by_vid.setdefault(vid, []).append(
+                        list(self.current_leg["approach_xy_m"])
+                    )
+                    retry_plan = select_victim_approach_point(
+                        self.grid, self.states, self.planning_cost, pose_xyz[:2], cand["mean_enu_m"],
+                        self.rover_radius, vctp=self.vctp, planner_mode=self.planner_mode,
+                        start_yaw=yaw,
+                        exclude_victims_xy=list(self.known_victims_xy.values()),
+                        extra_fine_blocked=self.onboard_map.fine_onboard_blocked,
+                        excluded_approaches=self.excluded_approaches_by_vid[vid],
+                        surface_z_m=self.layers.get("surface_z_m"),
+                        allow_reverse=False,
+                    )
+                    if retry_plan["status"] == "PLANNED":
+                        retry_plan["victim_candidate"] = cand
+                        retry_plan["priority_tier"] = self.current_leg.get("priority_tier", 0)
+                        self.rescue_events.append(dict(
+                            time_s=round(float(now_s), 3),
+                            type="APPROACH_RESELECTED",
+                            victim_id=vid,
+                            prev_approach_xy_m=list(self.current_leg["approach_xy_m"]),
+                            new_approach_xy_m=list(retry_plan["approach_xy_m"]),
+                            reason=self.controller.report.reason,
+                            rover_xy_m=[round(float(pose_xyz[0]), 4), round(float(pose_xyz[1]), 4)],
+                        ))
+                        self._activate_rescue_leg(retry_plan, [retry_plan], pose_xyz[:2], yaw)
+                        return 0.0, 0.0, False
                 self.rescue_events.append(dict(
                     time_s=round(float(now_s), 3),
                     type="LEG_ABORTED",
-                    victim_id=self.current_leg["victim_candidate"]["id"],
+                    victim_id=vid,
                     reason=self.controller.report.reason,
+                    rover_xy_m=[round(float(pose_xyz[0]), 4), round(float(pose_xyz[1]), 4)],
+                    rover_yaw_rad=round(float(yaw), 4),
+                    replan_count=int(self.controller.report.replan_count),
+                    controller_events=list(self.controller.report.events[-20:]),
                 ))
+                try:
+                    np.savez_compressed(
+                        self.rover_dir / f"abort_snapshot_v{vid:02d}.npz",
+                        time_s=np.float64(now_s),
+                        rover_xy_m=np.asarray(pose_xyz[:2], dtype=np.float64),
+                        rover_yaw_rad=np.float64(yaw),
+                        fine_onboard_blocked=self.onboard_map.fine_onboard_blocked.astype(np.uint8),
+                    )
+                except Exception:
+                    pass
+                self._defer_active_victim()
                 self._start_next_rescue_leg(pose_xyz[:2], yaw, now_s)
                 return 0.0, 0.0, self.finished
         else:
@@ -493,44 +732,147 @@ class RoverMissionCore:
 
         return float(v_cmd), float(w_cmd), False
 
-    def _step_rescue_confirm(self, now_s, dt, pose_xyz, rpy_est, bgr, depth):
+    def _step_rescue_confirm(self, now_s, dt, pose_xyz, rpy_est, bgr, depth, live_obs_enu=None,
+                             rgb_stamp_s=None, depth_stamp_s=None, rgb_pose_xyz=None, rgb_rpy=None):
         cand = self.current_leg["victim_candidate"]
         victim_xy = np.asarray(cand["mean_enu_m"], dtype=float)
-        desired_yaw = math.atan2(victim_xy[1] - pose_xyz[1], victim_xy[0] - pose_xyz[0])
+        sweep_offsets = getattr(self, "confirm_sweep_offsets_deg", [0.0, 22.0, -22.0])
+        sweep_idx = min(int(getattr(self, "confirm_sweep_idx", 0)), len(sweep_offsets) - 1)
+        offset_rad = math.radians(float(sweep_offsets[sweep_idx]))
+        desired_yaw = wrap_angle(
+            math.atan2(victim_xy[1] - pose_xyz[1], victim_xy[0] - pose_xyz[0]) + offset_rad
+        )
         yaw_err = wrap_angle(desired_yaw - rpy_est[2])
 
         if self.confirm_phase == "turn":
             self.confirm_turn_elapsed_s += dt
-            if abs(yaw_err) <= 0.14 or self.confirm_turn_elapsed_s >= 5.0:
+            turn_safe = True
+            if abs(yaw_err) > 0.14 and self.confirm_turn_elapsed_s < 5.0:
+                turn_safe, turn_reason = can_turn_in_place_safely(
+                    pose_xyz[:2], rpy_est[2], desired_yaw,
+                    onboard_map=self.onboard_map,
+                    obstacles_enu=live_obs_enu,
+                    victim_zones_xy=list(self.known_victims_xy.values()),
+                    vctp=self.vctp,
+                )
+            if not turn_safe:
+                self.rescue_events.append(dict(
+                    time_s=round(float(now_s), 3), type="CONFIRM_TURN_REJECTED", victim_id=cand["id"],
+                    reason=turn_reason, yaw_offset_deg=float(sweep_offsets[sweep_idx]),
+                    rover_xy_m=[round(float(x), 4) for x in pose_xyz[:2]],
+                ))
+                if sweep_idx > 0:
+                    # Skip unsafe auxiliary sweep offset without risking collision; try remaining offsets.
+                    if sweep_idx + 1 < len(sweep_offsets):
+                        self.confirm_sweep_idx = sweep_idx + 1
+                        self.confirm_turn_elapsed_s = 0.0
+                        return 0.0, 0.0, False
+                    self.confirm_phase = "settle"
+                    self.confirm_settle_s = 2.2
+                    self.confirm_settle_elapsed_s = 2.2
+                else:
+                    self.confirm_turn_blocked = True
+            if abs(yaw_err) <= 0.14 or self.confirm_turn_elapsed_s >= 5.0 or not turn_safe:
                 self.confirm_phase = "settle"
                 self.confirm_settle_s = 0.0
                 self.confirm_settle_elapsed_s = 0.0
+                self.confirm_hits = []
+                self.confirm_hit_count = 0
+                if sweep_idx == 0:
+                    self.confirm_last_rgb_stamp = None
+                    self.confirm_last_depth_stamp = None
+                self.confirm_last_reject = None
+                self.confirm_best = None
                 return 0.0, 0.0, False
             w_turn = float(np.clip(1.6 * yaw_err, -0.55, 0.55))
             return 0.0, w_turn, False
 
-        # Settle stationary for 2.2 s (capped at 5.0 s wall-time) and run onboard RGB-D YOLO confirmation.
+        # Require continuous stationary settle for 2.2 s (capped at 5.0 s wall-time) AND
+        # spatially consistent corroboration across >= 2 distinct synchronized RGB-D pairs.
         self.confirm_settle_elapsed_s += dt
         if abs(self.estimator.speed_mps) < 0.05 and abs(self.estimator.yaw_rate_rad_s) < 0.12:
             self.confirm_settle_s += dt
-        if bgr is not None and depth is not None and self.onboard_detector is not None:
-            res = confirm_victim_onboard(
-                self.onboard_detector, bgr, depth, pose_xyz[:2], rpy_est[2],
-                rpy_est[0], rpy_est[1], self.score_min,
-                cand["mean_enu_m"], cand["covariance_enu"],
-            )
-            self.confirm_frames += 1
-            if res.get("confirmed") and (
-                self.confirm_best is None or res["rover_score"] > self.confirm_best.get("rover_score", 0.0)
-            ):
-                self.confirm_best = res
-                cv2.imwrite(
-                    str(self.rover_dir / f"victim_{cand['id']:02d}_confirm.jpg"),
-                    bgr,
-                    [int(cv2.IMWRITE_JPEG_QUALITY), 90],
-                )
+        else:
+            self.confirm_settle_s = 0.0
+            self.confirm_hits = []
+            self.confirm_hit_count = 0
+            self.confirm_best = None
+            self.confirm_last_rgb_stamp = None
+            self.confirm_last_depth_stamp = None
 
-        if self.confirm_settle_s < 2.2 and self.confirm_settle_elapsed_s < 5.0:
+        if (
+            self.confirm_settle_s >= 0.40
+            and bgr is not None and depth is not None and self.onboard_detector is not None
+            and rgb_stamp_s is not None and depth_stamp_s is not None
+        ):
+            rgb_is_new = (
+                rgb_stamp_s is None
+                or self.confirm_last_rgb_stamp is None
+                or float(rgb_stamp_s) > float(self.confirm_last_rgb_stamp) + 1e-4
+            )
+            depth_is_new = (
+                depth_stamp_s is None
+                or self.confirm_last_depth_stamp is None
+                or float(depth_stamp_s) > float(self.confirm_last_depth_stamp) + 1e-4
+            )
+            if rgb_is_new and depth_is_new:
+                frame_age_s = max(0.0, float(now_s) - float(rgb_stamp_s)) if rgb_stamp_s is not None else 0.0
+                skew_s = (
+                    abs(float(rgb_stamp_s) - float(depth_stamp_s))
+                    if (rgb_stamp_s is not None and depth_stamp_s is not None) else 0.0
+                )
+                # Do NOT consume rgb_stamp_s if matching depth has not arrived yet (skew > 0.25 s):
+                # allow the next tick to form a valid synced pair once depth arrives.
+                if skew_s > 0.25:
+                    self.confirm_last_reject = "RGBD_TIMESTAMP_SKEW"
+                elif frame_age_s > 0.30:
+                    self.confirm_last_reject = "STALE_FRAME"
+                elif rgb_pose_xyz is None or rgb_rpy is None:
+                    self.confirm_last_reject = "CAPTURE_POSE_UNAVAILABLE"
+                else:
+                    img_pose = np.asarray(rgb_pose_xyz, dtype=float)
+                    img_rpy = rgb_rpy
+                    res = confirm_victim_onboard(
+                        self.onboard_detector, bgr, depth, img_pose[:2], img_rpy[2],
+                        img_rpy[0], img_rpy[1], self.score_min,
+                        cand["mean_enu_m"], cand["covariance_enu"],
+                        frame_age_s=frame_age_s,
+                        stationary_s=self.confirm_settle_s,
+                        min_stationary_s=0.40,
+                        radius_95_m=cand.get("radius_95_m"),
+                        camera_fov_rad=self.depth_fov,
+                        rgb_depth_skew_s=skew_s,
+                    )
+                    self.confirm_frames += 1
+                    if rgb_stamp_s is not None:
+                        self.confirm_last_rgb_stamp = float(rgb_stamp_s)
+                    if depth_stamp_s is not None:
+                        self.confirm_last_depth_stamp = float(depth_stamp_s)
+                    if res.get("confirmed"):
+                        det_xy = np.asarray(
+                            res.get("rover_mean_enu_m", res["fused_xy_m"])[:2], dtype=float
+                        )
+                        self.confirm_hits.append((det_xy, res))
+                        best_count, best_res = _consistent_hit_cluster(
+                            self.confirm_hits, max_dist_m=self.confirm_interframe_max_dist_m
+                        )
+                        self.confirm_hit_count = int(best_count)
+                        if best_res is not None and (
+                            self.confirm_best is None
+                            or best_res is not self.confirm_best
+                        ):
+                            self.confirm_best = best_res
+                            cv2.imwrite(
+                                str(self.rover_dir / f"victim_{cand['id']:02d}_confirm.jpg"),
+                                bgr,
+                                [int(cv2.IMWRITE_JPEG_QUALITY), 90],
+                            )
+                    else:
+                        self.confirm_last_reject = res.get("reject_reason")
+
+        settled_ok = self.confirm_settle_s >= 2.2
+        aux_empty_ready = (sweep_idx > 0 and len(self.confirm_hits) == 0 and self.confirm_settle_s >= 1.2)
+        if not settled_ok and not aux_empty_ready and self.confirm_settle_elapsed_s < 5.0:
             return 0.0, 0.0, False
 
         fused = self.confirm_best or dict(
@@ -539,7 +881,143 @@ class RoverMissionCore:
             fused_cov_enu=cand["covariance_enu"],
             rover_detections=0,
         )
-        cross_view = bool(fused.get("confirmed"))
+        corroborated = self.confirm_hit_count >= self.confirm_min_hits
+        cross_view = bool(fused.get("confirmed")) and settled_ok and corroborated
+        recent = self.current_leg.get("delivery_confirmation")
+        if (
+            not cross_view and settled_ok and recent is not None
+            and self.controller.report.status == "ARRIVED"
+            and 0.0 <= float(now_s) - recent["time_s"] <= 45.0
+            and self.confirm_hit_count == 0
+        ):
+            fused = recent["fused"]
+            self.confirm_hit_count = recent["hits"]
+            cross_view = True
+        delivery_margin = None
+        delivery_allowed = False
+        if cross_view:
+            delivery_margin = evaluate_delivery_distance_margin(
+                pose_xyz[:2], cand["mean_enu_m"], fused,
+                aerial_cov_enu=cand.get("covariance_enu"),
+                hard_limit_margin_m=self.delivery_position_margin_m,
+            )
+            delivery_allowed = delivery_margin["within_hard_limit"]
+            vid = cand["id"]
+            if not delivery_allowed and vid not in self.reapproached_delivery_vids:
+                strong_confirmation = (
+                    (fused.get("rover_score") or 0.0) >= 0.50
+                    and fused.get("association_dist_m", math.inf) <= 0.45
+                )
+                closer = plan_closer_delivery_reapproach(
+                    self.onboard_map, pose_xyz[:2], rpy_est[2], cand["mean_enu_m"],
+                    fused["fused_xy_m"], vctp=self.vctp,
+                    exclude_victims_xy=list(self.known_victims_xy.values()),
+                    max_standoff_m=delivery_margin["hard_limit_m"] - 0.15,
+                )
+                if closer is None and strong_confirmation:
+                    closer = plan_local_observation_approach(
+                        self.onboard_map, pose_xyz[:2], rpy_est[2], cand["mean_enu_m"],
+                        self.vctp, [pose_xyz[:2]], self.layers.get("surface_z_m"), live_obs_enu,
+                        min_standoff_m=1.12,
+                        max_standoff_m=delivery_margin["hard_limit_m"] - 0.10,
+                        confirmed_victim_xy=fused["fused_xy_m"],
+                    )
+                if closer is not None:
+                    self.reapproached_delivery_vids.add(vid)
+                    closer_plan = {
+                        **self.current_leg, **closer,
+                        "planner": closer.get("replan_status", closer.get("planner")),
+                        "approach_xy_m": closer["route_xy_m"][-1],
+                        "route_length_m": float(np.linalg.norm(
+                            np.diff(closer["route_xy_m"], axis=0), axis=1,
+                        ).sum()),
+                    }
+                    if strong_confirmation:
+                        closer_plan["delivery_confirmation"] = dict(
+                            time_s=float(now_s), fused=fused, hits=self.confirm_hit_count,
+                        )
+                    self.rescue_events.append(dict(
+                        type="DELIVERY_REAPPROACH", victim_id=vid,
+                        time_s=round(float(now_s), 3), delivery_margin=delivery_margin,
+                        new_approach_xy_m=closer_plan["approach_xy_m"],
+                    ))
+                    self._activate_rescue_leg(closer_plan, [closer_plan], pose_xyz[:2], rpy_est[2])
+                    return 0.0, 0.0, False
+
+        view_rejections = {
+            "NO_DETECTION", "LOW_CONF", "SPARSE_DEPTH_REJECT", "DEPTH_MAD_REJECT",
+            "TARGET_OUT_OF_CAMERA_FOV", "ASSOC_DIST_EXCEEDED", "BEARING_OR_DEPTH_MISMATCH",
+        }
+        range_needs_new_view = cross_view and not delivery_allowed and self.current_leg.get("sunken_target")
+        if (
+            (settled_ok or aux_empty_ready)
+            and (range_needs_new_view or (
+                not cross_view and (self.confirm_turn_blocked or self.confirm_last_reject in view_rejections)
+            ))
+        ):
+            if not range_needs_new_view and not self.confirm_turn_blocked and sweep_idx + 1 < len(sweep_offsets):
+                self.confirm_sweep_idx = sweep_idx + 1
+                self.confirm_phase = "turn"
+                self.confirm_turn_elapsed_s = 0.0
+                return 0.0, 0.0, False
+            vid = cand["id"]
+            count = self.confirm_reapproach_counts.get(vid, 0)
+            sunken = self.current_leg.get("sunken_target", False)
+            if count < (2 if sunken else 1) and (
+                self.deadline_s is None or float(now_s) < float(self.deadline_s) - 25.0
+            ):
+                excl = self.excluded_approaches_by_vid.setdefault(vid, [])
+                excl.append(list(self.current_leg["approach_xy_m"]))
+                excl.append([float(pose_xyz[0]), float(pose_xyz[1])])
+                for view_try in range(count, 2 if sunken else 1):
+                    self.confirm_reapproach_counts[vid] = view_try + 1
+                    # A low target can be visible from beyond the bank lip while
+                    # a nearer position remains available for the eventual drop.
+                    ring = {"min_standoff_m": 1.72, "max_standoff_m": 2.25} if view_try else {}
+                    alt_plan = select_victim_approach_point(
+                        self.grid, self.states, self.planning_cost, pose_xyz[:2], cand["mean_enu_m"],
+                        self.rover_radius, vctp=self.vctp, planner_mode=self.planner_mode,
+                        start_yaw=rpy_est[2],
+                        exclude_victims_xy=list(self.known_victims_xy.values()),
+                        extra_fine_blocked=self.onboard_map.fine_onboard_blocked,
+                        excluded_approaches=excl,
+                        surface_z_m=self.layers.get("surface_z_m"),
+                        allow_reverse=False, **ring,
+                    )
+                    if alt_plan["status"] == "PLANNED":
+                        break
+                    local_plan = plan_local_observation_approach(
+                        self.onboard_map, pose_xyz[:2], rpy_est[2], cand["mean_enu_m"], self.vctp,
+                        excl, self.layers.get("surface_z_m"), live_obs_enu, **ring,
+                    )
+                    if local_plan is not None:
+                        alt_plan = {**local_plan, "sunken_target": sunken}
+                        break
+                    self.rescue_events.append(dict(
+                        type="CONFIRM_REAPPROACH_UNAVAILABLE", victim_id=vid,
+                        time_s=round(float(now_s), 3), reason=alt_plan.get("reason"),
+                        rover_xy_m=[round(float(x), 4) for x in pose_xyz[:2]],
+                    ))
+                if alt_plan["status"] == "PLANNED":
+                    alt_plan["victim_candidate"] = cand
+                    alt_plan["priority_tier"] = self.current_leg.get("priority_tier", 0)
+                    reason = "DELIVERY_DISTANCE_EXCEEDED" if range_needs_new_view else self.confirm_last_reject
+                    self.rescue_events.append(dict(
+                        time_s=round(float(now_s), 3),
+                        type="CONFIRM_REAPPROACH_ALTERNATE_VIEW",
+                        victim_id=vid,
+                        prev_approach_xy_m=list(self.current_leg["approach_xy_m"]),
+                        new_approach_xy_m=list(alt_plan["approach_xy_m"]),
+                        reason=reason,
+                        rover_xy_m=[round(float(pose_xyz[0]), 4), round(float(pose_xyz[1]), 4)],
+                    ))
+                    print(
+                        f"[ROS2 Rover] Victim #{vid} view rejected ({reason}) -> "
+                        f"re-approaching alternate view {alt_plan['approach_xy_m']}.",
+                        flush=True,
+                    )
+                    self._activate_rescue_leg(alt_plan, [alt_plan], pose_xyz[:2], rpy_est[2])
+                    return 0.0, 0.0, False
         if cross_view:
             confirm_token = f"confirm_v{cand['id']}_{round(float(now_s), 2)}"
             report_evt = dict(
@@ -552,9 +1030,15 @@ class RoverMissionCore:
                 cross_view=True,
                 aerial_score=cand.get("mean_score"),
                 rover_score=fused.get("rover_score"),
+                confirm_hits=int(self.confirm_hit_count),
+                target_bearing_deg=fused.get("target_bearing_deg"),
+                det_bearing_deg=fused.get("det_bearing_deg"),
                 rover_pose_xy_m=[round(float(pose_xyz[0]), 4), round(float(pose_xyz[1]), 4)],
                 settled_s=round(float(self.confirm_settle_s), 2),
+                delivery_margin=delivery_margin,
             )
+            self.rescue_events.append(report_evt)
+        if delivery_allowed:
             delivery_evt = dict(
                 time_s=round(float(now_s), 3),
                 type="delivery",
@@ -564,9 +1048,10 @@ class RoverMissionCore:
                 victim_xy_m=fused["fused_xy_m"],
                 rover_xy_m=[round(float(pose_xyz[0]), 4), round(float(pose_xyz[1]), 4)],
                 rover_yaw_rad=round(float(rpy_est[2]), 4),
+                confirm_hits=int(self.confirm_hit_count),
                 settled_s=round(float(self.confirm_settle_s), 2),
             )
-            self.rescue_events.extend([report_evt, delivery_evt])
+            self.rescue_events.append(delivery_evt)
             self.completed_legs.append(dict(
                 victim_id=cand["id"],
                 status="DELIVERED",
@@ -574,38 +1059,63 @@ class RoverMissionCore:
                 planner=self.current_leg.get("planner"),
                 route_length_m=round(float(self.current_leg["route_length_m"]), 3),
                 cross_view=True,
+                confirm_hits=int(self.confirm_hit_count),
                 fused_xy_m=fused["fused_xy_m"],
                 settled_s=round(float(self.confirm_settle_s), 2),
             ))
             print(
                 f"[ROS2 Rover] Victim #{cand['id']} confirmed & delivered! "
-                f"fused={fused['fused_xy_m']} settled={self.confirm_settle_s:.2f}s",
+                f"fused={fused['fused_xy_m']} hits={self.confirm_hit_count} settled={self.confirm_settle_s:.2f}s",
                 flush=True,
             )
+        elif cross_view:
+            self.rescue_events.append(dict(
+                time_s=round(float(now_s), 3), type="DELIVERY_WITHHELD", victim_id=cand["id"],
+                reason="DELIVERY_DISTANCE_EXCEEDED", delivery_margin=delivery_margin,
+            ))
         else:
+            if not (settled_ok or aux_empty_ready):
+                skip_reason = "SETTLE_TIMEOUT_UNSTABLE"
+            elif len(self.confirm_hits) >= self.confirm_min_hits and not corroborated:
+                skip_reason = f"INCONSISTENT_ONBOARD_HITS({self.confirm_hit_count}/{self.confirm_min_hits})"
+            elif bool(fused.get("confirmed")) and not corroborated:
+                skip_reason = f"INSUFFICIENT_CORROBORATION({self.confirm_hit_count}/{self.confirm_min_hits})"
+            elif self.confirm_last_reject:
+                skip_reason = self.confirm_last_reject
+            elif self.confirm_turn_blocked:
+                skip_reason = "CONFIRM_TURN_BLOCKED"
+            else:
+                skip_reason = fused.get("reject_reason", "ONBOARD_UNCONFIRMED")
             unverified_evt = dict(
                 time_s=round(float(now_s), 3),
                 type="unverified_report",
                 victim_id=cand["id"],
                 confirm_token=None,
                 onboard_confirmed=False,
-                xy_enu_m=fused["fused_xy_m"],
+                xy_enu_m=cand["mean_enu_m"],
                 cross_view=False,
                 aerial_score=cand.get("mean_score"),
                 rover_score=None,
-                skip_reason=fused.get("reject_reason", "ONBOARD_UNCONFIRMED"),
+                confirm_hits=int(self.confirm_hit_count),
+                skip_reason=skip_reason,
                 rover_pose_xy_m=[round(float(pose_xyz[0]), 4), round(float(pose_xyz[1]), 4)],
                 settled_s=round(float(self.confirm_settle_s), 2),
             )
             self.rescue_events.append(unverified_evt)
+            if self.current_leg.get("sunken_target") and (
+                self.confirm_turn_blocked or self.confirm_last_reject in view_rejections
+            ):
+                self._defer_active_victim()
             print(
-                f"[ROS2 Rover] Victim #{cand['id']} unverified onboard -> skipped (cargo preserved).",
+                f"[ROS2 Rover] Victim #{cand['id']} aborted ({skip_reason}, "
+                f"hits={self.confirm_hit_count}, settled={self.confirm_settle_s:.2f}s) -> skipped (cargo preserved).",
                 flush=True,
             )
         self.known_victims_xy[cand["id"]] = list(fused["fused_xy_m"])
+        no_runover_r = 0.85 if cross_view else VICTIM_NO_RUNOVER_RADIUS_M
         self.onboard_map.mark_no_runover_zone(
             fused["fused_xy_m"],
-            radius_m=VICTIM_NO_RUNOVER_RADIUS_M,
+            radius_m=no_runover_r,
             keep_clear_xy=pose_xyz[:2],
             keep_clear_radius_m=0.50,
         )
@@ -714,6 +1224,7 @@ def run_ros2_rover(args):
             )
             self._publish_static_tfs()
             self.cmd_pub = self.create_publisher(Twist, "/rover/cmd_vel", 10)
+            self.core.before_replan = lambda: self._send_twist(0.0, 0.0)
             self._lock = threading.Lock()
             self._gps_samples = []
             self._latest_gps = None
@@ -722,7 +1233,12 @@ def run_ros2_rover(args):
             self._latest_pc = None
             self._latest_scan = None
             self._latest_bgr = None
+            self._latest_rgb_stamp = None
             self._latest_depth = None
+            self._latest_depth_stamp = None
+            self._rgb_history = deque(maxlen=40)
+            self._depth_history = deque(maxlen=40)
+            self._pose_history = deque(maxlen=80)
             self._last_tick_s = None
             self._fpv_dir = self.core.rover_dir / "fpv_frames"
             self._chase_dir = self.core.rover_dir / "chase_frames"
@@ -766,15 +1282,27 @@ def run_ros2_rover(args):
 
         def _on_gps(self, msg):
             enu = self.core.navsat.convert(msg.latitude, msg.longitude, msg.altitude, apply_noise=True)
+            stamp_s = self._msg_stamp_s(msg)
             with self._lock:
                 self._latest_gps = enu
                 if len(self._gps_samples) < 3:
                     self._gps_samples.append(enu)
+                if self._latest_rpy is not None:
+                    self._pose_history.append((stamp_s, np.asarray(enu, dtype=float).copy(), tuple(self._latest_rpy)))
 
         def _on_imu(self, msg):
             rpy = quat_xyzw_to_rpy(msg.orientation.x, msg.orientation.y, msg.orientation.z, msg.orientation.w)
+            stamp_s = self._msg_stamp_s(msg)
             with self._lock:
                 self._latest_rpy = rpy
+                if self.core.estimator is not None:
+                    self._pose_history.append((
+                        stamp_s,
+                        np.asarray(self.core.estimator.xyz, dtype=float).copy(),
+                        (float(rpy[0]), float(rpy[1]), float(self.core.estimator.yaw)),
+                    ))
+                elif self._latest_gps is not None:
+                    self._pose_history.append((stamp_s, np.asarray(self._latest_gps, dtype=float).copy(), tuple(rpy)))
 
         def _on_joints(self, msg):
             wheels = extract_wheel_positions_rad(msg.name, msg.position)
@@ -794,10 +1322,18 @@ def run_ros2_rover(args):
             with self._lock:
                 self._latest_scan = scan
 
+        def _msg_stamp_s(self, msg):
+            stamp = msg.header.stamp
+            val = float(stamp.sec) + float(stamp.nanosec) * 1e-9
+            return val if val > 0.0 else self.get_clock().now().nanoseconds * 1e-9
+
         def _on_rgb(self, msg):
             bgr = ros_image_to_bgr(msg.data, msg.width, msg.height, msg.encoding, msg.step)
+            stamp_s = self._msg_stamp_s(msg)
             with self._lock:
                 self._latest_bgr = bgr
+                self._latest_rgb_stamp = stamp_s
+                self._rgb_history.append((stamp_s, bgr))
             if args.record_cameras and not self.core.finished and self._fpv_idx % 2 == 0:
                 cv2.imwrite(
                     str(self._fpv_dir / f"{self._fpv_idx // 2:05d}.jpg"),
@@ -819,8 +1355,11 @@ def run_ros2_rover(args):
 
         def _on_depth(self, msg):
             depth = ros_depth_to_meters(msg.data, msg.width, msg.height, msg.encoding, msg.step)
+            stamp_s = self._msg_stamp_s(msg)
             with self._lock:
                 self._latest_depth = depth
+                self._latest_depth_stamp = stamp_s
+                self._depth_history.append((stamp_s, depth))
 
         def _send_twist(self, v, w):
             msg = Twist()
@@ -840,7 +1379,22 @@ def run_ros2_rover(args):
                 pc = self._latest_pc
                 scan = self._latest_scan
                 bgr = self._latest_bgr
+                rgb_stamp = self._latest_rgb_stamp
                 depth = self._latest_depth
+                depth_stamp = self._latest_depth_stamp
+                rgb_hist = list(self._rgb_history)
+                depth_hist = list(self._depth_history)
+                pose_hist = list(self._pose_history)
+
+            rgb_pose, rgb_rpy = None, None
+            paired = pair_synced_rgbd_and_pose(
+                rgb_hist, depth_hist, pose_hist,
+                max_sync_skew_s=0.20, max_pose_skew_s=0.15,
+                min_rgb_stamp_s=self.core.confirm_last_rgb_stamp,
+                min_depth_stamp_s=self.core.confirm_last_depth_stamp,
+            )
+            if paired is not None:
+                bgr, rgb_stamp, depth, depth_stamp, rgb_pose, rgb_rpy = paired
 
             if gps is None or rpy is None or wheels is None:
                 return
@@ -861,6 +1415,8 @@ def run_ros2_rover(args):
             v_cmd, w_cmd, done = self.core.step(
                 now_s=now_s, dt=dt, gps_enu=gps, rpy=rpy, wheel_rad=wheels,
                 lidar_xyz=pc, lidar_scan=scan, bgr=bgr, depth=depth,
+                rgb_stamp_s=rgb_stamp, depth_stamp_s=depth_stamp,
+                rgb_pose_xyz=rgb_pose, rgb_rpy=rgb_rpy,
             )
             self._send_twist(v_cmd, w_cmd)
             if done:

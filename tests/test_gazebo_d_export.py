@@ -33,13 +33,42 @@ class GazeboDExportTest(unittest.TestCase):
             self.assertEqual(fog.findall(".//visual"), [])
 
             emitters = {emitter.get("name"): emitter for emitter in fog.findall("./link/particle_emitter")}
-            self.assertEqual(len(emitters), 13)
+            self.assertEqual(len(emitters), 17)
             low = list(map(float, emitters["ground_mist_0_0"].findtext("pose").split()[:3]))
             high = list(map(float, emitters["ground_mist_2_3"].findtext("pose").split()[:3]))
             self.assertEqual(low[:2], [-6, -4])
             self.assertEqual(high[:2], [6, 4])
             self.assertAlmostEqual(high[2] - low[2], 6.0)
+            # Verify interior mist and haze particles stay strictly above local terrain + 1.45 m rover band.
+            for row in range(3):
+                j0, j1 = row * 6 // 3, (row + 1) * 6 // 3
+                for col in range(4):
+                    i0, i1 = col * 8 // 4, (col + 1) * 8 // 4
+                    tile_top = 1.0 + max(grid[4][j * 9 + i] for j in range(j0, j1 + 1) for i in range(i0, i1 + 1))
+                    em = emitters[f"ground_mist_{row}_{col}"]
+                    cz = float(em.findtext("pose").split()[2])
+                    sz = float(em.findtext("size").split()[2])
+                    pw = float(em.findtext("particle_size").split()[2])
+                    sr = float(em.findtext("scale_rate"))
+                    lt = float(em.findtext("lifetime"))
+                    min_edge_z = cz - 0.5 * sz - 0.5 * (pw + sr * lt)
+                    self.assertGreater(min_edge_z, tile_top + 1.8)
+            haze = emitters["valley_haze"]
+            haze_min_z = (
+                float(haze.findtext("pose").split()[2])
+                - 0.5 * float(haze.findtext("size").split()[2])
+                - 0.5 * (float(haze.findtext("particle_size").split()[2])
+                         + float(haze.findtext("scale_rate")) * float(haze.findtext("lifetime")))
+            )
+            self.assertGreater(haze_min_z, 1.0 + max(grid[4]) + 1.8)
+            # Verify all 4 outer rim emitters stay strictly outside playable bounds [-8..8, -6..6].
+            for k in range(4):
+                em = emitters[f"rim_fog_{k}"]
+                px, py = map(float, em.findtext("pose").split()[:2])
+                self.assertTrue(abs(px) > 8.0 or abs(py) > 6.0)
             for emitter in emitters.values():
+                pose_vals = list(map(float, emitter.findtext("pose").split()))
+                self.assertAlmostEqual(pose_vals[4], -1.5707963268, places=4)
                 self.assertIsNotNone(emitter.findtext("scale_rate"))
                 self.assertEqual(emitter.findtext("particle_scatter_ratio"), "0")
                 self.assertIsNone(emitter.find("color_range_image"))

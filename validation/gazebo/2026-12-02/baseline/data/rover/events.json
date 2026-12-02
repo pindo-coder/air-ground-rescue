@@ -1,0 +1,212 @@
+[
+  {
+    "time_s": 429.9,
+    "type": "report",
+    "victim_id": 1,
+    "confirm_token": "confirm_v1_429.9",
+    "onboard_confirmed": true,
+    "xy_enu_m": [
+      1.8465,
+      0.4937
+    ],
+    "cross_view": true,
+    "aerial_score": 0.6635,
+    "rover_score": 0.3852,
+    "confirm_hits": 11,
+    "target_bearing_deg": 8.8,
+    "det_bearing_deg": 2.2,
+    "rover_pose_xy_m": [
+      0.3888,
+      -0.1546
+    ],
+    "settled_s": 2.3
+  },
+  {
+    "time_s": 429.9,
+    "type": "delivery",
+    "victim_id": 1,
+    "confirm_token": "confirm_v1_429.9",
+    "onboard_confirmed": true,
+    "victim_xy_m": [
+      1.8465,
+      0.4937
+    ],
+    "rover_xy_m": [
+      0.3888,
+      -0.1546
+    ],
+    "rover_yaw_rad": 0.3794,
+    "confirm_hits": 11,
+    "settled_s": 2.3
+  },
+  {
+    "time_s": 465.4,
+    "type": "APPROACH_RESELECTED",
+    "victim_id": 2,
+    "prev_approach_xy_m": [
+      -1.0339,
+      -5.7499
+    ],
+    "new_approach_xy_m": [
+      -1.5628,
+      -4.7158
+    ],
+    "reason": "OBSTACLE_BLOCKED_NO_CONFIRMED_DETOUR: onboard obstacle blocks corridor; detour would enter unconfirmed (unknown) terrain",
+    "rover_xy_m": [
+      -1.3661,
+      -4.7147
+    ]
+  },
+  {
+    "time_s": 485.6,
+    "type": "LEG_ABORTED",
+    "victim_id": 2,
+    "reason": "STUCK_NO_PROGRESS: net movement < 0.25 m over 16.0 s (dist_to_goal=0.28 m)",
+    "rover_xy_m": [
+      -1.2788,
+      -4.7146
+    ],
+    "rover_yaw_rad": -2.9933,
+    "replan_count": 0,
+    "controller_events": [
+      {
+        "time_s": 472.8,
+        "type": "OBSTACLE_CELLS_BLOCKED",
+        "cells": [
+          {
+            "row": 196,
+            "col": 331,
+            "xy_m": [
+              -0.5625,
+              -5.4375
+            ],
+            "source": "lidar"
+          }
+        ],
+        "total_new": 1,
+        "rover_xy": [
+          -1.2851096851249144,
+          -4.761425909484627
+        ]
+      },
+      {
+        "time_s": 485.0,
+        "type": "OBSTACLE_CELLS_BLOCKED",
+        "cells": [
+          {
+            "row": 203,
+            "col": 334,
+            "xy_m": [
+              -0.1875,
+              -4.5625
+            ],
+            "source": "lidar"
+          }
+        ],
+        "total_new": 1,
+        "rover_xy": [
+          -1.2847039338128776,
+          -4.706579782788723
+        ]
+      },
+      {
+        "time_s": 485.5,
+        "type": "STUCK_STOP",
+        "reason": "STUCK_NO_PROGRESS: net movement < 0.25 m over 16.0 s (dist_to_goal=0.28 m)",
+        "rover_xy": [
+          -1.2797344671911879,
+          -4.721577313656295
+        ]
+      },
+      {
+        "time_s": 485.6,
+        "type": "STOPPED_SAFE",
+        "reason": "STUCK_NO_PROGRESS: net movement < 0.25 m over 16.0 s (dist_to_goal=0.28 m)",
+        "rover_xy": [
+          -1.278802818862793,
+          -4.714649288136659
+        ],
+        "dist_to_goal_m": 0.284
+      }
+    ]
+  },
+  {
+    "time_s": 566.3,
+    "type": "report",
+    "victim_id": 11,
+    "confirm_token": "confirm_v11_566.3",
+    "onboard_confirmed": true,
+    "xy_enu_m": [
+      -1.2701,
+      -1.2955
+    ],
+    "cross_view": true,
+    "aerial_score": 0.4956,
+    "rover_score": 0.8841,
+    "confirm_hits": 18,
+    "target_bearing_deg": 6.4,
+    "det_bearing_deg": -1.0,
+    "rover_pose_xy_m": [
+      -0.3877,
+      -1.1824
+    ],
+    "settled_s": 2.2
+  },
+  {
+    "time_s": 566.3,
+    "type": "delivery",
+    "victim_id": 11,
+    "confirm_token": "confirm_v11_566.3",
+    "onboard_confirmed": true,
+    "victim_xy_m": [
+      -1.2701,
+      -1.2955
+    ],
+    "rover_xy_m": [
+      -0.3877,
+      -1.1824
+    ],
+    "rover_yaw_rad": -2.9915,
+    "confirm_hits": 18,
+    "settled_s": 2.2
+  },
+  {
+    "time_s": 878.6,
+    "type": "CONFIRM_REAPPROACH_ALTERNATE_VIEW",
+    "victim_id": 10,
+    "prev_approach_xy_m": [
+      14.8513,
+      8.84
+    ],
+    "new_approach_xy_m": [
+      15.6513,
+      8.147
+    ],
+    "reason": "NO_DETECTION",
+    "rover_xy_m": [
+      14.6186,
+      9.0289
+    ]
+  },
+  {
+    "time_s": 910.2,
+    "type": "unverified_report",
+    "victim_id": 10,
+    "confirm_token": null,
+    "onboard_confirmed": false,
+    "xy_enu_m": [
+      14.4439,
+      7.4901
+    ],
+    "cross_view": false,
+    "aerial_score": 0.5109,
+    "rover_score": null,
+    "confirm_hits": 0,
+    "skip_reason": "NO_DETECTION",
+    "rover_pose_xy_m": [
+      15.21,
+      8.121
+    ],
+    "settled_s": 1.3
+  }
+]

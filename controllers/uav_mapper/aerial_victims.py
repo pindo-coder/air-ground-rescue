@@ -58,11 +58,22 @@ class AerialVictimTracker:
                 ))
             else:
                 cluster = self.clusters[best_idx]
+                fidx = int(frame_index)
+                if fidx in cluster["frames"]:
+                    # Deduplicate repeated detections from the same aerial frame (keep stronger score).
+                    pos = cluster["frames"].index(fidx)
+                    if score > cluster["scores"][pos]:
+                        cluster["scores"][pos] = score
+                        fused_mean, fused_cov = covariance_intersection(cluster["mean"], cluster["cov"], mean, cov)
+                        cluster["mean"] = fused_mean
+                        cluster["cov"] = fused_cov
+                        cluster["depths"][pos] = float(cand["depth"])
+                    continue
                 fused_mean, fused_cov = covariance_intersection(cluster["mean"], cluster["cov"], mean, cov)
                 cluster["mean"] = fused_mean
                 cluster["cov"] = fused_cov
                 cluster["scores"].append(score)
-                cluster["frames"].append(int(frame_index))
+                cluster["frames"].append(fidx)
                 cluster["timestamps"].append(float(timestamp_s))
                 cluster["observers"].append(obs_xy.tolist())
                 if len(cluster["evidences"]) < 6:
@@ -73,7 +84,7 @@ class AerialVictimTracker:
         """Return confirmed multi-view ENU victim candidate list (sorted by support)."""
         confirmed = []
         for cluster in self.clusters:
-            n_views = len(cluster["frames"])
+            n_views = len(set(cluster["frames"]))
             max_score = max(cluster["scores"])
             if n_views < min_views and max_score < high_score_single:
                 continue

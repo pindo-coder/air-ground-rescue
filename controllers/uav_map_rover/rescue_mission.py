@@ -15,7 +15,7 @@ from scipy.ndimage import label as _nd_label
 
 from grid_route import center_mask, plan, plan_dual
 from igha_star import fine_clearance_mask, plan_igha_star
-from route_tracker import OnboardObstacleMap, _astar_on_mask
+from route_tracker import OnboardObstacleMap, _astar_on_mask, wrap_angle
 from survey_map import BLOCKED, FREE
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -142,12 +142,86 @@ def _prepare_extra_fine_blocked(grid, extra_fine_blocked, start_xy, subdiv=4, cl
     return arr
 
 
+def _prior_elevation_m(xy, grid, vctp=None, surface_z_m=None):
+    """Sample sensor-derived prior terrain/surface height at `xy` (zero truth access)."""
+    if vctp is not None:
+        val = float(vctp.surface.sample_z(np.array([[float(xy[0]), float(xy[1])]], dtype=float))[0])
+        if math.isfinite(val):
+            return val
+    if surface_z_m is not None:
+        cell = grid.cell(xy)
+        if grid.contains(cell):
+            val = float(surface_z_m[cell])
+            if math.isfinite(val):
+                return val
+    return None
+
+
+def _terrain_los_penalty(app_xy, victim_xy, victim_z, grid, vctp=None, surface_z_m=None):
+    """Compute sensor-only 3D camera line-of-sight & bank-lip occlusion penalty."""
+    if victim_z is None or (vctp is None and surface_z_m is None):
+        return 0.0
+    app_z = _prior_elevation_m(app_xy, grid, vctp=vctp, surface_z_m=surface_z_m)
+    if app_z is None:
+        return 0.0
+    standoff = max(0.30, float(np.linalg.norm(app_xy - victim_xy)))
+    dz_drop = float(app_z - victim_z)
+    cam_z = float(app_z) + 0.30
+    tgt_z = float(victim_z) + 0.18
+    depr_deg = math.degrees(math.atan2(cam_z - tgt_z, standoff))
+
+    max_occ = 0.0
+    wall_excess_sum = 0.0
+    wall_samples = 0
+    rim_extent_m = 0.0
+    for t in (0.14, 0.24, 0.34, 0.44, 0.54, 0.64, 0.74, 0.84):
+        pt = app_xy + t * (victim_xy - app_xy)
+        pz = None
+        if vctp is not None:
+            fv = float(vctp.surface.sample_z(np.array([[float(pt[0]), float(pt[1])]], dtype=float))[0])
+            if math.isfinite(fv):
+                pz = fv
+                if dz_drop > 0.45 and fv > float(victim_z) + 0.45 * dz_drop:
+                    rim_extent_m = max(rim_extent_m, t * standoff)
+        if pz is None and surface_z_m is not None and t <= 0.82:
+            # Bilinear sample on coarse surface_z_m so 0.25 m rim shifts smoothly resolve gully channels.
+            fx = (float(pt[0]) - float(grid.origin[0])) / float(grid.resolution) - 0.5
+            fy = (float(pt[1]) - float(grid.origin[1])) / float(grid.resolution) - 0.5
+            c0_i, r0_i = int(math.floor(fx)), int(math.floor(fy))
+            tx, ty = fx - c0_i, fy - r0_i
+            acc, wsum = 0.0, 0.0
+            for dr_i, wy in ((0, 1.0 - ty), (1, ty)):
+                for dc_i, wx in ((0, 1.0 - tx), (1, tx)):
+                    rc = (r0_i + dr_i, c0_i + dc_i)
+                    if grid.contains(rc) and math.isfinite(float(surface_z_m[rc])):
+                        w = wx * wy
+                        acc += w * float(surface_z_m[rc])
+                        wsum += w
+            if wsum > 0.0:
+                pz = acc / wsum
+        if pz is None:
+            continue
+        ray_z = cam_z * (1.0 - t) + tgt_z * t
+        max_occ = max(max_occ, pz - ray_z)
+        if dz_drop > 0.45 and 0.20 <= t <= 0.82:
+            wall_excess_sum += max(0.0, float(pz) - float(victim_z))
+            wall_samples += 1
+
+    occ_pen = 24.0 * max(0.0, max_occ - 0.04)
+    fov_pen = 0.85 * max(0.0, depr_deg - 38.5)
+    mean_wall_h = (wall_excess_sum / wall_samples) if wall_samples > 0 else 0.0
+    lip_pen = (26.0 * mean_wall_h + 18.0 * max(0.0, rim_extent_m - 0.35)) if dz_drop > 0.45 else 0.0
+    return occ_pen + fov_pen + lip_pen
+
+
 def select_victim_approach_point(grid, states, planning_cost, start_xy, victim_xy,
                                  rover_radius_m, vctp=None, planner_mode="igha_vctp",
-                                 start_yaw=0.0, min_standoff_m=1.15, max_standoff_m=1.48,
+                                 start_yaw=0.0, min_standoff_m=1.22, max_standoff_m=1.54,
                                  ideal_standoff_m=None, exclude_victims_xy=None,
                                  victim_exclusion_radius_m=0.60,
-                                 extra_fine_blocked=None, excluded_approaches=None):
+                                 extra_fine_blocked=None, excluded_approaches=None,
+                                 allow_stage2=True, surface_z_m=None, fast_screen_only=False,
+                                 allow_reverse=True):
     """Select a safe confirmed approach pose beside a detected victim and plan a global route."""
     if ideal_standoff_m is None:
         ideal_standoff_m = configured_ideal_standoff_m(DEFAULT_IDEAL_STANDOFF_M)
@@ -171,52 +245,137 @@ def select_victim_approach_point(grid, states, planning_cost, start_xy, victim_x
         raw_cost = np.where(np.isfinite(planning_cost), np.maximum(planning_cost, 1.0), 1.0)
         fine_cost = np.repeat(np.repeat(raw_cost, 4, axis=0), 4, axis=1).astype(float)
     else:
-        fine_cost = None
+        fine_cost = np.ones(fine_grid.shape, dtype=float)
+    rough_map = None
+    bump_map = None
+    if vctp is not None and vctp.surface.fine_grid.shape == fine_grid.shape:
+        rough_map = vctp.surface.roughness_penalty()
+        from scipy.ndimage import median_filter as _med_filter
+        raw_fz = np.asarray(getattr(vctp.surface, "_raw_free_z", vctp.surface.fine_z_m), dtype=float)
+        fin_mask = np.isfinite(raw_fz)
+        if np.any(fin_mask):
+            filled = np.where(fin_mask, raw_fz, float(np.nanmedian(raw_fz)))
+            med3 = _med_filter(filled, size=3, mode="nearest")
+            bump_map = np.where(fin_mask, np.abs(raw_fz - med3), 0.0)
+            # Guide fine A* around sharp isolated >=3.2 cm ground sticks/rocks (zero on smooth slopes!).
+            from scipy.ndimage import maximum_filter as _max_filter
+            bump_halo = _max_filter(bump_map, size=5, mode="nearest")
+            fine_cost = fine_cost + np.where(bump_halo > 0.032, 35.0 * (bump_halo - 0.032) / 0.012, 0.0)
+    # Add a strong soft repulsive cost halo (radius 1.25 m) around OTHER non-active victims
+    # so transit routes naturally swing >= 1.25 m clear of 1.75 m-long lying casualties in open
+    # ground without falsely sealing unavoidable narrow bottleneck throats.
+    other_victims = [
+        np.asarray(v[:2], dtype=float) for v in all_victims
+        if float(np.linalg.norm(np.asarray(v[:2], dtype=float) - victim_xy)) > 0.15
+    ]
+    if other_victims:
+        halo_r = 1.25
+        pad = max(1, math.ceil(halo_r / fine_grid.resolution))
+        for ov in other_victims:
+            r0_v, c0_v = fine_grid.cell(ov)
+            for dr in range(-pad, pad + 1):
+                for dc in range(-pad, pad + 1):
+                    rr, cc = r0_v + dr, c0_v + dc
+                    if 0 <= rr < fine_grid.shape[0] and 0 <= cc < fine_grid.shape[1]:
+                        d_ov = float(np.linalg.norm(fine_grid.center((rr, cc)) - ov))
+                        if d_ov <= halo_r:
+                            fine_cost[rr, cc] += 45.0 * (1.0 - d_ov / (halo_r + 0.05))
 
-    # Search confirmed usable cells in a ring around the detected victim; expand to 1.58 m if tighter ring is empty.
+    # Detect sunken gully/embankment targets from sensor-only prior elevations (`surface_z_m` + `fine_ground_z_m`).
+    victim_z = _prior_elevation_m(victim_xy, grid, vctp=vctp, surface_z_m=surface_z_m)
+    is_sunken_target = False
+    if victim_z is not None and vctp is not None:
+        fr0, fc0 = fine_grid.cell(victim_xy)
+        rim_zs = []
+        fpad_chk = max(2, math.ceil(1.90 / fine_grid.resolution))
+        for dr in range(-fpad_chk, fpad_chk + 1, 2):
+            for dc in range(-fpad_chk, fpad_chk + 1, 2):
+                fc = (fr0 + dr, fc0 + dc)
+                if fine_grid.contains(fc) and usable_fine[fc]:
+                    rz = _prior_elevation_m(fine_grid.center(fc), grid, vctp=vctp, surface_z_m=surface_z_m)
+                    if rz is not None:
+                        rim_zs.append(rz)
+        if rim_zs and (float(np.median(rim_zs)) - float(victim_z)) > 0.45:
+            is_sunken_target = True
+
     r0, c0 = grid.cell(victim_xy)
+    fr0, fc0 = fine_grid.cell(victim_xy)
     d_start_to_victim = float(np.linalg.norm(victim_xy - start_xy))
     excl_pts = [np.asarray(p[:2], dtype=float) for p in (excluded_approaches or [])]
-    ring_limits = [max_standoff_m] + ([1.58] if max_standoff_m < 1.579 else [])
+    use_fine_sampling = bool(is_sunken_target or excl_pts)
+    eff_ideal_standoff = max(ideal_standoff_m, 1.80) if is_sunken_target else ideal_standoff_m
+    if is_sunken_target:
+        ring_limits = [max(max_standoff_m, 1.85)]
+    elif excl_pts:
+        ring_limits = [max_standoff_m] + ([1.58] if max_standoff_m < 1.579 else []) + [1.72]
+    else:
+        ring_limits = [max_standoff_m] + ([1.58] if max_standoff_m < 1.579 else [])
     candidates = []
     for upper_standoff in ring_limits:
-        pad = max(2, math.ceil((upper_standoff + 0.5) / grid.resolution))
         candidates = []
-        for dr in range(-pad, pad + 1):
-            for dc in range(-pad, pad + 1):
-                cell = (r0 + dr, c0 + dc)
-                if not grid.contains(cell):
-                    continue
-                xy = grid.center(cell)
-                if excl_pts and any(float(np.linalg.norm(xy - ex)) < 0.85 for ex in excl_pts):
-                    continue
-                fcell = fine_grid.cell(xy)
-                if not fine_grid.contains(fcell) or not usable_fine[fcell]:
-                    continue
-                standoff = float(np.linalg.norm(xy - victim_xy))
-                if not (min_standoff_m <= standoff <= upper_standoff):
-                    continue
-                approach_yaw = math.atan2(victim_xy[1] - xy[1], victim_xy[0] - xy[0])
-                vctp_ok = True
-                vctp_cost = 1.0
-                if vctp is not None:
-                    vr = vctp.check_pose(xy[0], xy[1], approach_yaw)
-                    vctp_ok = vr.status == "PASS"
-                    vctp_cost = vr.cost if vctp_ok else 99.0
-                t_cost = (float(planning_cost[cell])
-                          if planning_cost is not None and np.isfinite(planning_cost[cell]) else 1.0)
-                # Pre-score locally with a light Euclidean tie-breaker before exact geodesic ranking below.
-                d_start_to_cand = float(np.linalg.norm(xy - start_xy))
-                close_pen = 14.0 * max(0.0, 1.24 - standoff)
-                base_local_score = (
-                    (0.0 if vctp_ok else 50.0)
-                    + 1.4 * abs(standoff - ideal_standoff_m)
-                    + close_pen
-                    + 0.35 * t_cost
-                    + 0.25 * min(vctp_cost, 10.0)
-                )
-                pre_score = base_local_score + 0.15 * max(0.0, d_start_to_cand - d_start_to_victim + 0.25)
-                candidates.append((pre_score, base_local_score, standoff, approach_yaw, xy, vctp_ok))
+        if use_fine_sampling:
+            pad_f = max(4, math.ceil((upper_standoff + 0.35) / fine_grid.resolution))
+            stride = 1 if is_sunken_target and not allow_reverse else 2
+            sample_points = [
+                fine_grid.center((fr0 + dr, fc0 + dc))
+                for dr in range(-pad_f, pad_f + 1, stride)
+                for dc in range(-pad_f, pad_f + 1, stride)
+                if fine_grid.contains((fr0 + dr, fc0 + dc))
+            ]
+        else:
+            pad = max(2, math.ceil((upper_standoff + 0.5) / grid.resolution))
+            sample_points = [
+                grid.center((r0 + dr, c0 + dc))
+                for dr in range(-pad, pad + 1)
+                for dc in range(-pad, pad + 1)
+                if grid.contains((r0 + dr, c0 + dc))
+            ]
+        excl_r = 0.34 if is_sunken_target else 0.85
+        for xy in sample_points:
+            cell = grid.cell(xy)
+            if not grid.contains(cell):
+                continue
+            if excl_pts and any(float(np.linalg.norm(xy - ex)) < excl_r for ex in excl_pts):
+                continue
+            fcell = fine_grid.cell(xy)
+            if not fine_grid.contains(fcell) or not usable_fine[fcell]:
+                continue
+            standoff = float(np.linalg.norm(xy - victim_xy))
+            if not (min_standoff_m <= standoff <= upper_standoff):
+                continue
+            approach_yaw = math.atan2(victim_xy[1] - xy[1], victim_xy[0] - xy[0])
+            vctp_ok = True
+            vctp_cost = 1.0
+            if vctp is not None:
+                vr = vctp.check_pose(xy[0], xy[1], approach_yaw)
+                vctp_ok = vr.status == "PASS"
+                vctp_cost = vr.cost if vctp_ok else 99.0
+            t_cost = (float(planning_cost[cell])
+                      if planning_cost is not None and np.isfinite(planning_cost[cell]) else 1.0)
+            rough_pen = 0.0
+            if rough_map is not None:
+                r0_p, r1_p = max(0, fcell[0] - 2), min(fine_grid.shape[0], fcell[0] + 3)
+                c0_p, c1_p = max(0, fcell[1] - 2), min(fine_grid.shape[1], fcell[1] + 3)
+                rough_pen = 0.45 * float(np.max(rough_map[r0_p:r1_p, c0_p:c1_p]))
+                if bump_map is not None:
+                    max_bump = float(np.max(bump_map[r0_p:r1_p, c0_p:c1_p]))
+                    rough_pen += 140.0 * max(0.0, max_bump - 0.022)
+            los_pen = _terrain_los_penalty(
+                xy, victim_xy, victim_z, grid, vctp=vctp, surface_z_m=surface_z_m
+            )
+            d_start_to_cand = float(np.linalg.norm(xy - start_xy))
+            close_pen = 14.0 * max(0.0, (1.50 if is_sunken_target else 1.20) - standoff)
+            base_local_score = (
+                (0.0 if vctp_ok else 50.0)
+                + 1.4 * abs(standoff - eff_ideal_standoff)
+                + close_pen
+                + 0.35 * t_cost
+                + 0.25 * min(vctp_cost, 10.0)
+                + rough_pen
+                + (1.65 if is_sunken_target and not allow_reverse else 1.0) * los_pen
+            )
+            pre_score = base_local_score + 0.15 * max(0.0, d_start_to_cand - d_start_to_victim + 0.25)
+            candidates.append((pre_score, base_local_score, standoff, approach_yaw, xy, vctp_ok))
         if candidates:
             break
 
@@ -229,6 +388,37 @@ def select_victim_approach_point(grid, states, planning_cost, start_xy, victim_x
             victim_xy_m=victim_xy.tolist(),
             dual_route=dual,
         )
+
+    if is_sunken_target and not allow_reverse and vctp is not None and planner_mode == "igha_vctp":
+        # Face a low target before entering its narrow rim. A safe position
+        # there may have insufficient evidence for turning the chassis in place.
+        for _, _, standoff, facing, approach, endpoint_passed in candidates[:16]:
+            if not endpoint_passed:
+                continue
+            direction = np.array([math.cos(facing), math.sin(facing)])
+            for alignment_m in (0.55, 0.15):
+                staging = approach - alignment_m * direction
+                segment = np.linspace(staging, approach, 10)
+                cells = [fine_grid.cell(point) for point in segment]
+                if not all(fine_grid.contains(cell) and usable_fine[cell] for cell in cells):
+                    continue
+                try:
+                    incoming = _astar_on_mask(fine_grid, usable_fine, start_xy, staging, fine_cost)
+                except ValueError:
+                    continue
+                incoming = OnboardObstacleMap._thin_route(incoming, spacing_m=0.25)
+                incoming[0] = start_xy
+                path = np.vstack((incoming, segment[::3]))
+                audit = vctp.audit_path_and_sweep(path, start_yaw=start_yaw)
+                if audit["all_passed"]:
+                    return dict(
+                        status="PLANNED", planner="astar_aligned_approach",
+                        victim_xy_m=victim_xy.tolist(), approach_xy_m=approach.tolist(),
+                        approach_yaw_rad=round(facing, 4), standoff_m=round(standoff, 3),
+                        sunken_target=True, route_xy_m=path.tolist(),
+                        route_length_m=float(np.linalg.norm(np.diff(path, axis=0), axis=1).sum()),
+                        vctp_audit=audit,
+                    )
 
     # First compute confirmed fine A* paths so true geodesic near-side & flyby clearance govern ranking.
     last_reason = "NO_CONFIRMED_ROUTE"
@@ -275,80 +465,183 @@ def select_victim_approach_point(grid, states, planning_cost, start_xy, victim_x
             approach_xy_m=axy.tolist(),
             approach_yaw_rad=round(approach_yaw, 4),
             standoff_m=round(standoff, 3),
+            sunken_target=bool(is_sunken_target),
             route_xy_m=astar_path.tolist(),
             route_length_m=astar_len,
             vctp_audit=vctp_audit,
         )
 
     deferred_igha = None
+    deferred_other_grazing = False
     has_clean_alternative = any(item[7] >= 1.35 for item in astar_candidates)
+    budget_exhausted_candidates = []
+    any_budget_exhausted = False
     exhausted_count = 0
-    for _, standoff, approach_yaw, axy, _, astar_path, astar_len, min_mid_d in astar_candidates[:4]:
+    max_ring_standoff = max(ring_limits)
+
+    def _validate_terminal_pose(route_xy, route_xyyaw, fallback_standoff_upper):
+        """Ensure planner and tracker share ONE audited terminal pose inside confirmed clearance,
+        standoff ring, VCTP pass, and yaw-sweep safety."""
+        pts = np.asarray(route_xy, dtype=float)
+        if len(pts) == 0:
+            return None, "EMPTY_ROUTE"
+        term_xy = pts[-1]
+        fc = fine_grid.cell(term_xy)
+        if not fine_grid.contains(fc) or not usable_fine[fc]:
+            return None, "TERMINAL_POSE_OUTSIDE_CONFIRMED_CLEARANCE"
+        if any(float(np.linalg.norm(term_xy - ex)) < excl_r for ex in excl_pts):
+            return None, "TERMINAL_POSE_REPEATS_EXCLUDED_APPROACH"
+        term_standoff = float(np.linalg.norm(term_xy - victim_xy))
+        if not (min_standoff_m - 0.05 <= term_standoff <= fallback_standoff_upper + 0.05):
+            return None, f"TERMINAL_STANDOFF_OUT_OF_RING({term_standoff:.3f}m)"
+        term_approach_yaw = math.atan2(victim_xy[1] - term_xy[1], victim_xy[0] - term_xy[0])
+        if route_xyyaw is not None and len(route_xyyaw) > 0:
+            term_yaw = float(route_xyyaw[-1][2])
+        elif len(pts) >= 2:
+            term_yaw = math.atan2(pts[-1][1] - pts[-2][1], pts[-1][0] - pts[-2][0])
+        else:
+            term_yaw = float(start_yaw)
+        if vctp is not None:
+            vr = vctp.check_pose(float(term_xy[0]), float(term_xy[1]), term_approach_yaw)
+            if vr.status != "PASS":
+                return None, f"TERMINAL_VCTP_{vr.status}:{vr.reason}"
+            sw = vctp.audit_yaw_sweep(float(term_xy[0]), float(term_xy[1]), term_yaw, term_approach_yaw)
+            if not sw["all_passed"]:
+                ff = sw.get("first_failure") or {}
+                return None, f"TERMINAL_SWEEP_{ff.get('status', 'FAIL')}:{ff.get('reason', 'VCTP_FAILED')}"
+        return (term_xy, term_approach_yaw, term_standoff), "OK"
+
+    def _build_igha_doc(igha_res, astar_len):
+        term_info, term_reason = _validate_terminal_pose(
+            igha_res["route_xy_m"], igha_res.get("route_xyyaw_m"), max_ring_standoff,
+        )
+        if term_info is None:
+            return None, term_reason
+        term_xy, term_approach_yaw, term_standoff = term_info
+        return dict(
+            status="PLANNED",
+            planner="igha_vctp",
+            victim_xy_m=victim_xy.tolist(),
+            approach_xy_m=term_xy.tolist(),
+            approach_yaw_rad=round(term_approach_yaw, 4),
+            standoff_m=round(term_standoff, 3),
+            sunken_target=bool(is_sunken_target),
+            route_xy_m=igha_res["route_xy_m"],
+            route_xyyaw_m=igha_res["route_xyyaw_m"],
+            route_length_m=float(igha_res["route_length_m"]),
+            astar_length_m=astar_len,
+            vctp_audit=igha_res["vctp"],
+            igha_stats=igha_res["stats"],
+        ), "OK"
+
+    igha_goal_tol = 0.16 if is_sunken_target else 0.22
+    stage1_candidates = ([] if fast_screen_only else astar_candidates[:4])
+    # Stage 1: Fast screen (5,000 expansions) with tight goal_tol_m (< tracker tolerance).
+    for item in stage1_candidates:
+        _, standoff, approach_yaw, axy, _, astar_path, astar_len, min_mid_d = item
         igha = plan_igha_star(
             grid, planning_states, vctp, start_xy, axy, rover_radius_m,
-            start_yaw=start_yaw, goal_yaw=None, goal_tol_m=0.45,
+            start_yaw=start_yaw, goal_yaw=None, goal_tol_m=igha_goal_tol,
             max_expansions=5000,
             extra_fine_blocked=eff_fine_blocked,
+            allow_reverse=allow_reverse,
         )
         if igha["status"] == "PLANNED":
+            plan_doc, term_reason = _build_igha_doc(igha, astar_len)
+            if plan_doc is None:
+                last_reason = term_reason
+                continue
             ipts = np.asarray(igha["route_xy_m"], dtype=float)
-            igha_mid_d = float(np.min(np.linalg.norm(ipts[:-3] - victim_xy, axis=1))) if len(ipts) > 3 else standoff
-            plan_doc = dict(
-                status="PLANNED",
-                planner="igha_vctp",
-                victim_xy_m=victim_xy.tolist(),
-                approach_xy_m=axy.tolist(),
-                approach_yaw_rad=round(approach_yaw, 4),
-                standoff_m=round(standoff, 3),
-                route_xy_m=igha["route_xy_m"],
-                route_xyyaw_m=igha["route_xyyaw_m"],
-                route_length_m=float(igha["route_length_m"]),
-                astar_length_m=astar_len,
-                vctp_audit=igha["vctp"],
-                igha_stats=igha["stats"],
+            igha_mid_d = float(np.min(np.linalg.norm(ipts[:-3] - victim_xy, axis=1))) if len(ipts) > 3 else plan_doc["standoff_m"]
+            igha_other_d = (
+                min(float(np.min(np.linalg.norm(ipts - ov[None, :], axis=1))) for ov in other_victims)
+                if (other_victims and len(ipts) > 0) else math.inf
             )
-            if igha_mid_d < 1.15 and has_clean_alternative:
+            astar_clears_others = (
+                (not other_victims)
+                or min(float(np.min(np.linalg.norm(astar_path - ov[None, :], axis=1))) for ov in other_victims) >= 1.10
+            )
+            grazed_other = igha_other_d < 1.05 and astar_clears_others
+            if (igha_mid_d < 1.15 and has_clean_alternative) or grazed_other:
                 if deferred_igha is None:
                     deferred_igha = plan_doc
+                    deferred_other_grazing = grazed_other
                 continue
             return plan_doc
         last_reason = igha.get("reason", "IGHA_NO_ROUTE")
-        if (igha.get("stats") or {}).get("expanded_nodes", 0) >= 4900:
+        if bool(igha.get("budget_exhausted")):
+            any_budget_exhausted = True
+            budget_exhausted_candidates.append(item)
             exhausted_count += 1
             if exhausted_count >= 2:
                 break
 
-    if deferred_igha is not None:
+    if deferred_igha is not None and not deferred_other_grazing:
         return deferred_igha
 
     # Hard geometric vetting (Batch 1A invariant): A* fallback is permitted ONLY if the candidate
-    # passes full uncached PATH + SWEEP VCTP verification (never bypass VCTP on fallback).
+    # passes full uncached PATH + SWEEP VCTP verification AND unified terminal-pose checks.
+    # Evaluate fast audited A* fallback before expensive Stage-2 (25,000-expansion) escalation
+    # so long clean corridors dispatch in <1 s instead of burning ~50 s of simulation clock.
     for _, standoff, approach_yaw, axy, _, astar_path, astar_len, _ in astar_candidates[:6]:
         vctp_audit = vctp.audit_path_and_sweep(astar_path, start_yaw=start_yaw)
         if not vctp_audit["all_passed"]:
             ff = vctp_audit.get("first_failure") or {}
-            last_reason = (
+            fb_reason = (
                 f"ASTAR_FALLBACK_VCTP_REJECTED: {ff.get('status', 'FAIL')} "
                 f"{ff.get('reason', 'VCTP_FAILED')}@{ff.get('kind', 'path')}"
             )
+            last_reason = f"{last_reason}; {fb_reason}" if any_budget_exhausted else fb_reason
             continue
+        term_info, term_reason = _validate_terminal_pose(astar_path, None, max_ring_standoff)
+        if term_info is None:
+            last_reason = f"{last_reason}; {term_reason}" if any_budget_exhausted else term_reason
+            continue
+        term_xy, term_approach_yaw, term_standoff = term_info
         return dict(
             status="PLANNED",
             planner="astar_fallback",
             fallback_reason=last_reason,
             victim_xy_m=victim_xy.tolist(),
-            approach_xy_m=axy.tolist(),
-            approach_yaw_rad=round(approach_yaw, 4),
-            standoff_m=round(standoff, 3),
+            approach_xy_m=term_xy.tolist(),
+            approach_yaw_rad=round(term_approach_yaw, 4),
+            standoff_m=round(term_standoff, 3),
+            sunken_target=bool(is_sunken_target),
             route_xy_m=astar_path.tolist(),
             route_length_m=astar_len,
             vctp_audit=vctp_audit,
         )
 
+    if deferred_igha is not None:
+        return deferred_igha
+
+    # Stage 2: Before giving up with NO_ROUTE on a VCTP-hard detour where audited A* failed,
+    # escalate IGHA* expansion budget (25,000) for budget-exhausted candidates.
+    if allow_stage2:
+        for item in budget_exhausted_candidates[:2]:
+            _, standoff, approach_yaw, axy, _, astar_path, astar_len, _ = item
+            igha = plan_igha_star(
+                grid, planning_states, vctp, start_xy, axy, rover_radius_m,
+                start_yaw=start_yaw, goal_yaw=None, goal_tol_m=igha_goal_tol,
+                max_expansions=25000,
+                extra_fine_blocked=eff_fine_blocked,
+                allow_reverse=allow_reverse,
+            )
+            if igha["status"] == "PLANNED":
+                plan_doc, term_reason = _build_igha_doc(igha, astar_len)
+                if plan_doc is not None:
+                    return plan_doc
+                last_reason = term_reason
+                continue
+            last_reason = igha.get("reason", last_reason)
+            if bool(igha.get("budget_exhausted")):
+                any_budget_exhausted = True
+
     dual = plan_dual(grid, states, start_xy, candidates[0][4], rover_radius_m, planning_cost)
     return dict(
         status="NO_ROUTE",
         reason=last_reason,
+        budget_exhausted=bool(any_budget_exhausted),
         victim_xy_m=victim_xy.tolist(),
         approach_xy_m=candidates[0][4].tolist(),
         dual_route=dual,
@@ -356,12 +649,11 @@ def select_victim_approach_point(grid, states, planning_cost, start_xy, victim_x
 
 
 def _candidate_priority_tier(victim: dict) -> int:
-    """Rank high-support multi-view candidates ahead of marginal 2-view low-score clues."""
+    """Rank independent multi-view candidates (views >= 3) ahead of 2-hit clues (preserving 2-hit real targets in Tier 1)."""
     if "views" not in victim:
         return 0
     views = int(victim.get("views", 0))
-    max_score = float(victim.get("max_score", victim.get("mean_score", 0.0)))
-    if views >= 3 or max_score >= 0.60:
+    if views >= 3:
         return 0
     return 1
 
@@ -369,30 +661,48 @@ def _candidate_priority_tier(victim: dict) -> int:
 def plan_next_victim(grid, states, planning_cost, rover_xy, rover_yaw,
                      remaining_victims, rover_radius_m, vctp=None, planner_mode="igha_vctp",
                      exclude_victims_xy=None, ideal_standoff_m=None,
-                     extra_fine_blocked=None, excluded_approaches_by_vid=None):
+                     extra_fine_blocked=None, excluded_approaches_by_vid=None,
+                     surface_z_m=None, allow_reverse=True):
     """Select the highest-priority, bottleneck-safe, shortest-tour confirmed reachable victim."""
     all_exclude = (list(exclude_victims_xy) if exclude_victims_xy is not None
                    else [v["mean_enu_m"] for v in remaining_victims])
     excl_map = excluded_approaches_by_vid or {}
     plans = []
     # Plan high-confidence Tier-0 candidates first; only plan marginal Tier-1 clues if no Tier-0 victim is reachable.
-    tier0 = [v for v in remaining_victims if _candidate_priority_tier(v) == 0]
-    tier1 = [v for v in remaining_victims if _candidate_priority_tier(v) != 0]
+    # Sort nearest-first within each tier and skip expensive Stage-2 escalations on far candidates once
+    # a closer candidate in the same tier already planned cleanly (avoiding >100 s sim-time stalls).
+    rxy = np.asarray(rover_xy[:2], dtype=float)
+    def _euclid(v):
+        vxy = v["mean_enu_m"]
+        return math.hypot(float(vxy[0]) - float(rxy[0]), float(vxy[1]) - float(rxy[1]))
+
+    tier0 = sorted([v for v in remaining_victims if _candidate_priority_tier(v) == 0], key=_euclid)
+    tier1 = sorted([v for v in remaining_victims if _candidate_priority_tier(v) != 0], key=_euclid)
     for group in (tier0, tier1):
         if not group:
             continue
+        has_planned = False
+        best_planned_euclid = math.inf
         for victim in group:
+            d_euc = _euclid(victim)
             res = select_victim_approach_point(
                 grid, states, planning_cost, rover_xy, victim["mean_enu_m"],
                 rover_radius_m, vctp=vctp, planner_mode=planner_mode, start_yaw=rover_yaw,
                 ideal_standoff_m=ideal_standoff_m, exclude_victims_xy=all_exclude,
                 extra_fine_blocked=extra_fine_blocked,
                 excluded_approaches=excl_map.get(victim["id"]),
+                allow_stage2=(not has_planned),
+                surface_z_m=surface_z_m,
+                fast_screen_only=bool(has_planned and d_euc > best_planned_euclid + 10.0),
+                allow_reverse=allow_reverse,
             )
             res["victim_candidate"] = victim
             res["priority_tier"] = _candidate_priority_tier(victim)
             plans.append(res)
-        if any(p["status"] == "PLANNED" for p in plans):
+            if res["status"] == "PLANNED":
+                has_planned = True
+                best_planned_euclid = min(best_planned_euclid, d_euc)
+        if has_planned:
             break
     reachable = [p for p in plans if p["status"] == "PLANNED"]
     if not reachable:
@@ -509,12 +819,17 @@ def confirm_victim_onboard(detector, bgr, depth, pose_xy, yaw, roll, pitch,
                            score_min, victim_mean_enu, victim_cov_enu, max_assoc_m=1.8,
                            frame_age_s=0.0, max_frame_age_s=0.30,
                            stationary_s=None, min_stationary_s=0.40,
-                           radius_95_m=None):
-    """Run onboard rover RGB-D person detection with freshness & diagnostic reporting."""
+                           radius_95_m=None, camera_fov_rad=math.pi / 2.0,
+                           rgb_depth_skew_s=0.0, max_sync_skew_s=0.25,
+                           max_bearing_err_rad=0.45, max_range_err_m=1.1):
+    """Run onboard rover RGB-D person detection with camera FOV, sync, depth, and bearing consistency."""
     target = np.asarray(victim_mean_enu, dtype=float)
     pose_xy_arr = np.asarray(pose_xy[:2], dtype=float)
     standoff_m = round(float(np.linalg.norm(pose_xy_arr - target)), 3)
     checked_yaw = round(float(yaw), 4)
+    target_bearing = wrap_angle(
+        math.atan2(target[1] - pose_xy_arr[1], target[0] - pose_xy_arr[0]) - float(yaw)
+    )
     assoc_limit = float(max_assoc_m)
     if radius_95_m is not None and math.isfinite(float(radius_95_m)):
         assoc_limit = min(float(max_assoc_m), max(1.50, 1.5 * float(radius_95_m)))
@@ -529,14 +844,20 @@ def confirm_victim_onboard(detector, bgr, depth, pose_xy, yaw, roll, pitch,
         nearest_det_dist_m=None,
         standoff_m=standoff_m,
         checked_yaw_rad=checked_yaw,
+        target_bearing_deg=round(math.degrees(target_bearing), 1),
         assoc_limit_m=round(assoc_limit, 3),
         frame_age_s=round(float(frame_age_s), 4),
+        rgb_depth_skew_s=round(float(rgb_depth_skew_s), 4),
     )
 
     if stationary_s is not None and float(stationary_s) < float(min_stationary_s):
         return dict(base_fail, reject_reason="NOT_SETTLED")
     if frame_age_s is not None and float(frame_age_s) > float(max_frame_age_s):
         return dict(base_fail, reject_reason="STALE_FRAME")
+    if rgb_depth_skew_s is not None and abs(float(rgb_depth_skew_s)) > float(max_sync_skew_s):
+        return dict(base_fail, reject_reason="RGBD_TIMESTAMP_SKEW")
+    if camera_fov_rad is not None and abs(target_bearing) > (0.5 * float(camera_fov_rad) + 0.08):
+        return dict(base_fail, reject_reason="TARGET_OUT_OF_CAMERA_FOV")
 
     pose_2d = np.array([float(pose_xy_arr[0]), float(pose_xy_arr[1]), float(yaw)], dtype=float)
     pose_cov = np.diag([0.06 ** 2, 0.06 ** 2, 0.02 ** 2])
@@ -581,18 +902,61 @@ def confirm_victim_onboard(detector, bgr, depth, pose_xy, yaw, roll, pitch,
             diagnostics=det_diag,
         )
 
-    best = min(detections, key=lambda d: float(np.linalg.norm(d["mean"] - target)))
-    dist = float(np.linalg.norm(best["mean"] - target))
-    if dist > assoc_limit:
+    # Evaluate every confident box against association distance, bearing, and range BEFORE
+    # choosing the best match so an invalid nearby box never shadows a valid box in the same frame.
+    valid_matches = []
+    assoc_passed = []
+    all_scored = []
+    for det in detections:
+        dist = float(np.linalg.norm(det["mean"] - target))
+        det_bearing = wrap_angle(
+            math.atan2(det["mean"][1] - pose_xy_arr[1], det["mean"][0] - pose_xy_arr[0]) - float(yaw)
+        )
+        det_range = float(np.linalg.norm(det["mean"] - pose_xy_arr))
+        bearing_err = abs(wrap_angle(det_bearing - target_bearing))
+        range_err = abs(det_range - float(standoff_m))
+        entry = dict(
+            det=det, dist=dist, det_bearing=det_bearing, det_range=det_range,
+            bearing_err=bearing_err, range_err=range_err,
+        )
+        all_scored.append(entry)
+        if dist <= assoc_limit:
+            assoc_passed.append(entry)
+            bearing_ok = (max_bearing_err_rad is None) or (bearing_err <= float(max_bearing_err_rad))
+            range_ok = (max_range_err_m is None) or (range_err <= float(max_range_err_m))
+            if bearing_ok and range_ok:
+                valid_matches.append(entry)
+
+    if not valid_matches:
+        if assoc_passed:
+            nearest = min(assoc_passed, key=lambda item: item["dist"])
+            return dict(
+                base_fail,
+                reject_reason="BEARING_OR_DEPTH_MISMATCH",
+                rover_detections=len(detections),
+                raw_detections=len(all_dets),
+                raw_max_score=raw_max_score,
+                nearest_det_dist_m=round(nearest["dist"], 3),
+                det_bearing_deg=round(math.degrees(nearest["det_bearing"]), 1),
+                det_range_m=round(nearest["det_range"], 3),
+                diagnostics=det_diag,
+            )
+        nearest = min(all_scored, key=lambda item: item["dist"])
         return dict(
             base_fail,
             reject_reason="ASSOC_DIST_EXCEEDED",
             rover_detections=len(detections),
             raw_detections=len(all_dets),
             raw_max_score=raw_max_score,
-            nearest_det_dist_m=round(dist, 3),
+            nearest_det_dist_m=round(nearest["dist"], 3),
             diagnostics=det_diag,
         )
+
+    chosen = min(valid_matches, key=lambda item: item["dist"])
+    best = chosen["det"]
+    dist = chosen["dist"]
+    det_bearing = chosen["det_bearing"]
+    det_range = chosen["det_range"]
 
     fused_mean, fused_cov = covariance_intersection(
         target, np.asarray(victim_cov_enu, dtype=float), best["mean"], best["cov"]
@@ -600,6 +964,11 @@ def confirm_victim_onboard(detector, bgr, depth, pose_xy, yaw, roll, pitch,
     return dict(
         confirmed=True,
         reject_reason="OK",
+        rover_mean_enu_m=[round(float(best["mean"][0]), 4), round(float(best["mean"][1]), 4)],
+        target_bearing_deg=round(math.degrees(target_bearing), 1),
+        det_bearing_deg=round(math.degrees(det_bearing), 1),
+        det_range_m=round(det_range, 3),
+        rgb_depth_skew_s=round(float(rgb_depth_skew_s), 4),
         fused_xy_m=[round(float(fused_mean[0]), 4), round(float(fused_mean[1]), 4)],
         fused_cov_enu=[[round(float(v), 5) for v in row] for row in fused_cov],
         rover_xy_m=[round(float(best["mean"][0]), 4), round(float(best["mean"][1]), 4)],
@@ -746,6 +1115,79 @@ def plan_closer_delivery_reapproach(onboard_map, pose_xy, yaw, aerial_xy, fused_
                 replan_status=status,
                 vctp_audit=meta.get("audit"),
             )
+    return None
+
+
+def plan_local_observation_approach(onboard_map, pose_xy, yaw, victim_xy, vctp,
+                                    excluded_approaches, surface_z_m, live_obstacles_enu,
+                                    min_standoff_m=1.22, max_standoff_m=1.75,
+                                    confirmed_victim_xy=None):
+    """Find a new recording position near a safe stop, with a verified departure."""
+    grid = onboard_map.fine_grid
+    pose = np.asarray(pose_xy[:2], dtype=float)
+    target = np.asarray(victim_xy[:2], dtype=float)
+    confirmed = target if confirmed_victim_xy is None else np.asarray(confirmed_victim_xy[:2], dtype=float)
+    excluded = np.asarray(excluded_approaches, dtype=float).reshape(-1, 2)
+    victim_z = _prior_elevation_m(target, onboard_map.grid, vctp, surface_z_m)
+    r0, c0 = grid.cell(target)
+    radius = math.ceil(max_standoff_m / grid.resolution)
+    usable = onboard_map.usable_mask
+    candidates = []
+    for row in range(max(0, r0 - radius), min(grid.shape[0], r0 + radius + 1)):
+        for col in range(max(0, c0 - radius), min(grid.shape[1], c0 + radius + 1)):
+            if not usable[row, col]:
+                continue
+            xy = np.asarray(grid.center((row, col)))
+            standoff = float(np.linalg.norm(xy - target))
+            confirmed_standoff = float(np.linalg.norm(xy - confirmed))
+            travel = float(np.linalg.norm(xy - pose))
+            if not (min_standoff_m <= min(standoff, confirmed_standoff)
+                    and max(standoff, confirmed_standoff) <= max_standoff_m
+                    and 0.23 <= travel <= 2.5):
+                continue
+            if np.any(np.linalg.norm(excluded - xy, axis=1) < 0.23):
+                continue
+            facing = math.atan2(target[1] - xy[1], target[0] - xy[0])
+            if vctp.check_pose(*xy, facing).status != "PASS":
+                continue
+            los = _terrain_los_penalty(xy, target, victim_z, onboard_map.grid, vctp, surface_z_m)
+            score = los + 3.0 * travel + 2.0 * abs(standoff - (min_standoff_m + max_standoff_m) / 2)
+            candidates.append((score, xy))
+
+    attempted = []
+    for _, point in sorted(candidates, key=lambda item: item[0]):
+        if len(attempted) >= 6:
+            break
+        if any(float(np.linalg.norm(point - previous)) < 0.25 for previous in attempted):
+            continue
+        attempted.append(point)
+        path, _, audit = onboard_map.replan_with_audit(
+            pose, point, live_obstacles_enu, vctp=vctp, start_yaw=yaw,
+            max_vctp_retries=1, goal_tol_m=0.16,
+        )
+        if path is None or len(path) < 2 or not audit.get("full_hard_verified"):
+            continue
+        end = path[-1]
+        standoff = float(np.linalg.norm(end - target))
+        confirmed_standoff = float(np.linalg.norm(end - confirmed))
+        if not (min_standoff_m <= min(standoff, confirmed_standoff)
+                and max(standoff, confirmed_standoff) <= max_standoff_m):
+            continue
+        if np.any(np.linalg.norm(excluded - end, axis=1) < 0.23):
+            continue
+        tangent = path[-1] - path[-2]
+        departure = math.atan2(tangent[1], tangent[0])
+        facing = math.atan2(target[1] - end[1], target[0] - end[0])
+        if not vctp.audit_yaw_sweep(*end, departure, facing)["all_passed"]:
+            continue
+        return dict(
+            status="PLANNED", planner="local_observation_approach",
+            victim_xy_m=target.tolist(), approach_xy_m=end.tolist(),
+            approach_yaw_rad=facing, standoff_m=standoff,
+            route_xy_m=path.tolist(),
+            route_length_m=float(np.linalg.norm(np.diff(path, axis=0), axis=1).sum()),
+            vctp_audit=audit["audit"],
+        )
     return None
 
 

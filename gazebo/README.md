@@ -1,5 +1,7 @@
 # Gazebo Harmonic + ROS 2 Jazzy · D 山洪森林场景完整复现手册
 
+**2026-12-02 雾天阶段归档**记录了当前算法、实际使用的 Gazebo 场景、run11 的 2/3 有效投送回放和待完善事项。[阶段记录与复跑命令](../validation/gazebo/2026-12-02/README.md)
+
 本分支已同步 Webots `main` 至 `8fa1611`，在 **Gazebo Sim Harmonic（8.x）+ ROS 2 Jazzy（`ros_gz_bridge`）** 上完整复现以下空地协同救援能力：
 
 - **4WD 工业级载具与静态双仓架**：完整导出 `RescueRoverBody` + 4 个 `RescueRoverWheel`（轴距 `0.300 m`、轮距 `0.410 m`、轮径 `0.090 m`、离地 `0.090 m`，与 VCTP 几何 100% 一致）以及后甲板双仓物资释放架（静态外观，零雷达/相机遮挡、无多余碰撞体）。

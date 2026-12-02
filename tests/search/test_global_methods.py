@@ -12,7 +12,7 @@ for name in ("uav_mapper", "uav_map_rover"):
 
 from grid_route import plan_dual
 from igha_star import plan_igha_star
-from survey_map import BLOCKED, FREE, UNKNOWN, Grid
+from survey_map import BLOCKED, FREE, UNKNOWN, Grid, compose_fine_ground, despike_fine_ground
 from survey_refinement import select_patches_density, select_patches_route_value
 from vctp import FineTerrainSurface, VctpChecker
 
@@ -144,6 +144,201 @@ class GlobalPlanningMethodsTests(unittest.TestCase):
         # Verify route bypassed the (5.0, 4.0) rock cleanly.
         pts = np.asarray(res["route_xy_m"])
         self.assertGreater(float(np.min(np.linalg.norm(pts - [5.0, 4.0], axis=1))), 0.35)
+
+    def test_despike_fine_ground_removes_fog_jitter_while_preserving_slopes_rocks_and_unknown(self):
+        import tempfile
+
+        # 1. Reproduce exact 7x7 foggy depth jitter patch observed at (-20.94, +2.94) on a ~12.8 deg slope.
+        fog_patch = np.array([
+            [0.932, 0.973, 0.938, 0.993, 0.951, 1.020, 0.990],
+            [0.975, 0.985, 0.966, 1.033, 1.013, 1.009, 1.086],
+            [1.005, 0.981, 0.995, 1.000, 1.019, 1.026, 1.077],
+            [1.048, 1.015, 1.079, 1.057, 1.056, 1.062, 1.070],
+            [1.064, 1.088, 1.064, 1.072, 1.124, 1.162, 1.090],
+            [1.090, 1.148, 1.141, 1.108, 1.135, 1.112, 1.133],
+            [1.105, 1.120, 1.127, 1.113, 1.120, 1.131, 1.166],
+        ], dtype=float)
+        coarse_p = Grid((0.0, 0.0), 0.5, (4, 4))
+        fine_p = Grid((0.0, 0.0), 0.125, (16, 16))
+        states_p = np.full(coarse_p.shape, FREE, dtype=np.int8)
+        raw_fz = np.full(fine_p.shape, np.nan)
+        raw_fz[4:11, 4:11] = fog_patch
+        clean_fz_1x = despike_fine_ground(raw_fz)
+        clean_fz_2x = despike_fine_ground(clean_fz_1x)
+
+        cx, cy = fine_p.center((7, 7))
+        vctp_raw = VctpChecker(FineTerrainSurface(fine_p, raw_fz, coarse_p, states_p))
+        vctp_1x = VctpChecker(FineTerrainSurface(fine_p, clean_fz_1x, coarse_p, states_p))
+        vctp_2x = VctpChecker(FineTerrainSurface(fine_p, clean_fz_2x, coarse_p, states_p))
+        raw_fails, c1_fails, c2_fails = 0, 0, 0
+        for dy in np.linspace(-0.20, 0.20, 9):
+            for dx in np.linspace(-0.15, 0.15, 7):
+                if vctp_raw.check_pose(cx + dx, cy + dy, math.pi / 2).status != "PASS":
+                    raw_fails += 1
+                if vctp_1x.check_pose(cx + dx, cy + dy, math.pi / 2).status != "PASS":
+                    c1_fails += 1
+                if vctp_2x.check_pose(cx + dx, cy + dy, math.pi / 2).status != "PASS":
+                    c2_fails += 1
+        self.assertGreater(raw_fails, 0)
+        self.assertEqual(c1_fails, 0)
+        self.assertEqual(c2_fails, 0)
+
+        # 2. Exact planar preservation (8 deg gentle, 22 deg steep pitch, 19 deg steep roll) + UNKNOWN border.
+        coarse = Grid.from_bounds([[0.0, 0.0], [6.0, 6.0]], 0.5)
+        fine = Grid.from_bounds([[0.0, 0.0], [6.0, 6.0]], 0.125)
+        states = np.full(coarse.shape, FREE, dtype=np.int8)
+        rr, cc = np.indices(fine.shape)
+        x = fine.origin[0] + (cc + 0.5) * fine.resolution
+        y = fine.origin[1] + (rr + 0.5) * fine.resolution
+
+        steep_pitch = x * math.tan(math.radians(22.0))
+        steep_pitch_out = despike_fine_ground(despike_fine_ground(steep_pitch))
+        np.testing.assert_allclose(steep_pitch_out, steep_pitch, atol=1e-5)
+        r_p = VctpChecker(FineTerrainSurface(fine, steep_pitch_out, coarse, states)).check_pose(3.0, 3.0, 0.0)
+        self.assertEqual(r_p.status, "FAIL")
+        self.assertIn("EXCESSIVE_PITCH", r_p.reason)
+
+        steep_roll = y * math.tan(math.radians(19.0))
+        steep_roll_out = despike_fine_ground(despike_fine_ground(steep_roll))
+        np.testing.assert_allclose(steep_roll_out, steep_roll, atol=1e-5)
+        r_r = VctpChecker(FineTerrainSurface(fine, steep_roll_out, coarse, states)).check_pose(3.0, 3.0, 0.0)
+        self.assertEqual(r_r.status, "FAIL")
+        self.assertIn("EXCESSIVE_ROLL", r_r.reason)
+
+        # 3. Preserve real >=2x2 belly rocks (0.10 m and 0.14 m), tall 1x1 rock (0.14 m), and 0.12 m step.
+        rc = fine.cell((3.0, 3.0))
+        for rock_h in (0.10, 0.14):
+            rock_z = np.zeros(fine.shape, dtype=float)
+            rock_z[rc[0] - 1:rc[0] + 1, rc[1] - 1:rc[1] + 1] = rock_h
+            rock_out = despike_fine_ground(despike_fine_ground(rock_z))
+            self.assertAlmostEqual(float(rock_out.max()), rock_h, places=4)
+            r_rock = VctpChecker(FineTerrainSurface(fine, rock_out, coarse, states)).check_pose(3.0, 3.0, 0.0)
+            self.assertEqual(r_rock.status, "FAIL")
+            self.assertIn("BELLY_CLEARANCE", r_rock.reason)
+
+        tall_1x1 = np.zeros(fine.shape, dtype=float)
+        tall_1x1[rc] = 0.14
+        tall_1x1_out = despike_fine_ground(despike_fine_ground(tall_1x1))
+        self.assertAlmostEqual(float(tall_1x1_out[rc]), 0.14, places=4)
+
+        step_z = np.where(x >= 3.0, 0.12, 0.0)
+        step_out = despike_fine_ground(despike_fine_ground(step_z))
+        self.assertAlmostEqual(float(step_out[24, 25] - step_out[24, 23]), 0.12, places=4)
+
+        # 4. UNKNOWN / NaN cells must remain strictly NaN and adjacent slopes unbiased.
+        border_z = steep_pitch.copy()
+        border_z[:, 24:] = np.nan
+        border_out = despike_fine_ground(despike_fine_ground(border_z))
+        self.assertTrue(np.all(np.isnan(border_out[:, 24:])))
+        np.testing.assert_allclose(border_out[:, :24], border_z[:, :24], atol=1e-5)
+
+        # 5. End-to-end FineTerrainSurface.from_uav_map + IGHA* on a saved noisy 12 deg corridor map.
+        c_cor = Grid.from_bounds([[0.0, 0.0], [10.0, 6.0]], 0.5)
+        f_cor = Grid.from_bounds([[0.0, 0.0], [10.0, 6.0]], 0.125)
+        st_cor = np.full(c_cor.shape, FREE, dtype=np.int8)
+        cr, cc_ = np.indices(c_cor.shape)
+        cx_c = c_cor.origin[0] + (cc_ + 0.5) * c_cor.resolution
+        fr, fc_ = np.indices(f_cor.shape)
+        fx_c = f_cor.origin[0] + (fc_ + 0.5) * f_cor.resolution
+        coarse_gz = (cx_c * math.tan(math.radians(12.5))).astype(np.float32)
+        rng = np.random.default_rng(7)
+        noisy_fz = (fx_c * math.tan(math.radians(12.5)) + rng.uniform(-0.045, 0.045, size=f_cor.shape)).astype(np.float32)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            npz_path = Path(tmpdir) / "uav_map.npz"
+            np.savez(
+                npz_path,
+                origin_xy_m=np.asarray(c_cor.origin, dtype=np.float32),
+                resolution_m=np.float32(c_cor.resolution),
+                states=st_cor,
+                ground_z_m=coarse_gz,
+                fine_ground_z_m=noisy_fz,
+                fine_resolution_m=np.float32(f_cor.resolution),
+            )
+            fs = FineTerrainSurface.from_uav_map(npz_path)
+            res = plan_igha_star(
+                c_cor, st_cor, VctpChecker(fs),
+                start_xy=[1.5, 3.0], goal_xy=[8.5, 3.0],
+                rover_radius_m=0.40, start_yaw=0.0,
+            )
+            self.assertEqual(res["status"], "PLANNED")
+            self.assertTrue(res["vctp"]["all_passed"])
+            self.assertTrue(res["vctp"]["dense_all_passed"])
+
+        # 6. Multi-view consistent single-cell 0.10 m protrusion (Codex P1 counterexample):
+        #    compose_fine_ground -> save uav_map.npz -> FineTerrainSurface.from_uav_map -> VCTP
+        #    must preserve the bump and reject with FAIL / BELLY_CLEARANCE(0.100m).
+        for bump_h in (0.10, 0.08):
+            view = np.zeros(fine.shape, dtype=np.float32)
+            view[rc] = bump_h
+            fused_fine = compose_fine_ground(
+                coarse, [view.copy(), view.copy(), view.copy()],
+                states, np.zeros(coarse.shape, dtype=np.float32), subdiv=4,
+            )
+            self.assertAlmostEqual(float(fused_fine[rc]), bump_h, places=4)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                npz_path = Path(tmpdir) / "uav_map.npz"
+                np.savez(
+                    npz_path,
+                    origin_xy_m=np.asarray(coarse.origin, dtype=np.float32),
+                    resolution_m=np.float32(coarse.resolution),
+                    states=states,
+                    ground_z_m=np.zeros(coarse.shape, dtype=np.float32),
+                    fine_ground_z_m=fused_fine,
+                    fine_resolution_m=np.float32(fine.resolution),
+                )
+                fs_loaded = FineTerrainSurface.from_uav_map(npz_path)
+                vctp_loaded = VctpChecker(fs_loaded)
+                bx, by = fine.center(rc)
+                r_single = vctp_loaded.check_pose(bx, by, 0.0)
+                self.assertEqual(r_single.status, "FAIL")
+                self.assertIn("BELLY_CLEARANCE", r_single.reason)
+                r_batch = vctp_loaded.check_poses_batch([bx], [by], [0.0])
+                self.assertTrue(bool(r_batch["is_fail"][0]))
+                self.assertGreaterEqual(float(r_batch["max_belly_protrusion_m"][0]), bump_h - 1e-4)
+
+    def test_igha_star_distinguishes_budget_exhaustion_from_blocked_corridor(self):
+        coarse = Grid.from_bounds([[0.0, 0.0], [12.0, 8.0]], 0.5)
+        fine = Grid.from_bounds([[0.0, 0.0], [12.0, 8.0]], 0.125)
+        states = np.full(coarse.shape, FREE, dtype=np.int8)
+        # Put a wide U-shaped barrier requiring a real detour around y > 6.5 m.
+        states[2:12, 11:13] = BLOCKED
+        fine_z = np.zeros(fine.shape, dtype=float)
+        vctp = VctpChecker(FineTerrainSurface(fine, fine_z, coarse, states))
+
+        # Tight expansion budget must report IGHA_EXPANSION_BUDGET_EXHAUSTED, not blocked corridor.
+        res_tight = plan_igha_star(
+            coarse, states, vctp,
+            start_xy=[2.0, 3.5], goal_xy=[9.5, 3.5],
+            rover_radius_m=0.40, start_yaw=0.0, max_expansions=40,
+        )
+        self.assertEqual(res_tight["status"], "NO_ROUTE")
+        self.assertTrue(res_tight["budget_exhausted"])
+        self.assertIn("IGHA_EXPANSION_BUDGET_EXHAUSTED", res_tight["reason"])
+
+        # Default budget (35,000) solves the detour cleanly with full dense VCTP audit passing.
+        res_default = plan_igha_star(
+            coarse, states, vctp,
+            start_xy=[2.0, 3.5], goal_xy=[9.5, 3.5],
+            rover_radius_m=0.40, start_yaw=0.0,
+        )
+        self.assertEqual(res_default["status"], "PLANNED")
+        self.assertTrue(res_default["vctp"]["dense_all_passed"])
+
+        # A genuinely sealed VCTP wall (24 deg slope across the whole width) must report blocked, not budget.
+        rr, cc = np.indices(fine.shape)
+        x = fine.origin[0] + (cc + 0.5) * fine.resolution
+        wall_z = np.where((x >= 5.5) & (x <= 6.5), (x - 5.5) * math.tan(math.radians(24.0)), 0.0)
+        wall_z = np.where(x > 6.5, 1.0 * math.tan(math.radians(24.0)), wall_z)
+        states_open = np.full(coarse.shape, FREE, dtype=np.int8)
+        vctp_wall = VctpChecker(FineTerrainSurface(fine, wall_z, coarse, states_open))
+        res_wall = plan_igha_star(
+            coarse, states_open, vctp_wall,
+            start_xy=[2.0, 4.0], goal_xy=[9.5, 4.0],
+            rover_radius_m=0.40, start_yaw=0.0, max_expansions=35000,
+        )
+        self.assertEqual(res_wall["status"], "NO_ROUTE")
+        self.assertFalse(res_wall["budget_exhausted"])
+        self.assertIn("VCTP_BLOCKED_OR_UNKNOWN_CORRIDOR", res_wall["reason"])
 
 
 if __name__ == "__main__":

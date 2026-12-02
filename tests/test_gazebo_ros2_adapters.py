@@ -485,6 +485,556 @@ class GazeboRos2SensorAdaptersTest(unittest.TestCase):
         np.testing.assert_allclose(b_pc.mean(axis=0), b_cw.mean(axis=0), atol=0.05)
         np.testing.assert_allclose(e_pc.mean(axis=0), e_cw.mean(axis=0), atol=0.05)
 
+    @unittest.skipUnless(HAS_SCIPY, "scipy required for RoverMissionCore")
+    def test_rover_mission_core_depart_align_and_confirm_timeouts(self):
+        import json
+        import tempfile
+        import numpy as np
+        from rover_nav_node import RoverMissionCore
+        from survey_map import FREE, Grid
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            run_dir = Path(tmpdir)
+            coarse = Grid.from_bounds([[0.0, 0.0], [10.0, 10.0]], 0.5)
+            fine = Grid.from_bounds([[0.0, 0.0], [10.0, 10.0]], 0.125)
+            states = np.full(coarse.shape, FREE, dtype=np.int8)
+            np.savez(
+                run_dir / "uav_map.npz",
+                version=np.int32(1),
+                frame="ENU",
+                origin_xy_m=np.asarray(coarse.origin, dtype=np.float32),
+                resolution_m=np.float32(coarse.resolution),
+                states=states,
+                ground_z_m=np.zeros(coarse.shape, dtype=np.float32),
+                slope_deg=np.zeros(coarse.shape, dtype=np.float32),
+                planning_cost=np.ones(coarse.shape, dtype=np.float32),
+                fine_ground_z_m=np.zeros(fine.shape, dtype=np.float32),
+                fine_resolution_m=np.float32(fine.resolution),
+            )
+            (run_dir / "map_config.json").write_text(json.dumps({
+                "rover_radius_m": 0.40,
+                "max_slope_deg": 18.0,
+                "deployment_xy_enu_m": [2.0, 5.0],
+            }), encoding="utf-8")
+            (run_dir / "aerial_victims.json").write_text(json.dumps({
+                "candidates": [{
+                    "id": 1,
+                    "mean_enu_m": [7.5, 5.0],
+                    "covariance_enu": [[0.04, 0.0], [0.0, 0.04]],
+                    "views": 4,
+                    "mean_score": 0.72,
+                    "max_score": 0.80,
+                }]
+            }), encoding="utf-8")
+
+            core = RoverMissionCore(
+                run_dir, mode="rescue", planner_mode="igha_vctp",
+                local_policy="rule", detector_mode="surrogate_rgbd",
+                max_victims=1, timeout_s=60.0, gps_noise_m=0.0,
+            )
+            # Start facing West (pi) when victim is straight East -> triggers DEPART_ALIGN.
+            core.initialize(0.0, np.array([2.0, 5.0, 0.0]), (0.0, 0.0, math.pi))
+            self.assertIsNotNone(core.depart_align_wp)
+
+            # Codex P1 #2: Inject a live LiDAR obstacle at 0.33 m (< 0.36 m sweep threshold)
+            # directly into step(); DEPART_ALIGN must abort cleanly and NOT command w=-0.75.
+            lidar_close = np.array([[0.33, 0.0, 0.05]], dtype=float)
+            v_cmd, w_cmd, finished = core.step(
+                0.1, 0.1, np.array([2.0, 5.0, 0.0]), (0.0, 0.0, math.pi),
+                np.array([0.0, 0.0]), lidar_xyz=lidar_close,
+            )
+            self.assertFalse(finished)
+            self.assertEqual(v_cmd, 0.0)
+            self.assertEqual(w_cmd, 0.0)
+            self.assertIsNone(core.depart_align_wp)
+
+            # On clear ground (no close obstacle), DEPART_ALIGN turns in place and clears once aligned.
+            core.depart_align_wp = np.array([4.0, 5.0], dtype=float)
+            core.depart_align_elapsed_s = 0.0
+            v_cmd, w_cmd, finished = core.step(0.2, 0.1, np.array([2.0, 5.0, 0.0]), (0.0, 0.0, math.pi), np.array([0.0, 0.0]))
+            self.assertFalse(finished)
+            self.assertEqual(v_cmd, 0.0)
+            self.assertGreater(abs(w_cmd), 0.1)
+
+            v_cmd, w_cmd, finished = core.step(0.3, 0.1, np.array([2.0, 5.0, 0.0]), (0.0, 0.0, 0.05), np.array([0.0, 0.0]))
+            self.assertIsNone(core.depart_align_wp)
+
+            # Verify confirm_phase "turn" timeout transitions cleanly to "settle".
+            core.confirm_phase = "turn"
+            core.confirm_turn_elapsed_s = 4.95
+            core.step(1.0, 0.1, np.array([6.0, 5.0, 0.0]), (0.0, 0.0, math.pi), np.array([0.0, 0.0]))
+            self.assertEqual(core.confirm_phase, "settle")
+
+            # Verify non-continuous settle resets confirm_settle_s when motion resumes (real wheel + yaw motion).
+            core.confirm_settle_s = 1.5
+            core.confirm_settle_elapsed_s = 1.5
+            core.step(1.1, 0.1, np.array([6.014, 5.0, 0.0]), (0.0, 0.0, 0.02), np.array([0.16, 0.16]))
+            self.assertEqual(core.confirm_settle_s, 0.0)
+
+            # Codex P1 #1: Even with a valid onboard RGB-D confirmation injected, if settle times out
+            # at 5.0 s while still moving (speed ~ 0.14 m/s, yaw_rate ~ 0.20 rad/s, settle = 0.0 s),
+            # NEVER emit report/delivery or MISSION_SUCCESS; preserve cargo and log SETTLE_TIMEOUT_UNSTABLE.
+            core.confirm_best = dict(
+                confirmed=True,
+                fused_xy_m=[7.5, 5.0],
+                fused_cov_enu=[[0.02, 0.0], [0.0, 0.02]],
+                rover_score=0.91,
+                rover_detections=3,
+            )
+            core.confirm_settle_s = 0.0
+            core.confirm_settle_elapsed_s = 4.95
+            _, _, finished = core.step(2.0, 0.1, np.array([6.028, 5.0, 0.0]), (0.0, 0.0, 0.04), np.array([0.32, 0.32]))
+            self.assertTrue(finished)
+            self.assertEqual(len(core.completed_legs), 0)
+            evt_types = [e["type"] for e in core.rescue_events]
+            self.assertNotIn("report", evt_types)
+            self.assertNotIn("delivery", evt_types)
+            self.assertEqual(core.rescue_events[-1]["skip_reason"], "SETTLE_TIMEOUT_UNSTABLE")
+            status_doc = json.loads((run_dir / "rover" / "rescue_status.json").read_text(encoding="utf-8"))
+            self.assertNotEqual(status_doc["status"], "MISSION_SUCCESS")
+            self.assertEqual(status_doc["delivered_count"], 0)
+            if core.telemetry_file is not None:
+                core.telemetry_file.close()
+
+    @unittest.skipUnless(HAS_SCIPY, "scipy required for RoverMissionCore")
+    def test_rover_mission_core_corroboration_gate_rejects_single_frame_and_accepts_two_fresh_frames(self):
+        import json
+        import tempfile
+        import numpy as np
+        from rover_nav_node import RoverMissionCore
+        from survey_map import FREE, Grid
+
+        class _MockDetector:
+            def __init__(self, xy, score=0.82):
+                self.xy = np.asarray(xy, dtype=float)
+                self.score = float(score)
+
+            def localize(self, bgr, depth, pose_2d, pose_cov, rp):
+                return [dict(
+                    mean=self.xy.copy(),
+                    cov=np.diag([0.04, 0.04]),
+                    score=self.score,
+                    depth=float(np.linalg.norm(self.xy - pose_2d[:2])),
+                    bbox=[120, 90, 180, 150],
+                )]
+
+        def _run_scenario(frame_stamps, target_xy, rover_xy, rover_yaw):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                run_dir = Path(tmpdir)
+                coarse = Grid.from_bounds([[0.0, 0.0], [10.0, 10.0]], 0.5)
+                fine = Grid.from_bounds([[0.0, 0.0], [10.0, 10.0]], 0.125)
+                states = np.full(coarse.shape, FREE, dtype=np.int8)
+                np.savez(
+                    run_dir / "uav_map.npz",
+                    version=np.int32(1), frame="ENU",
+                    origin_xy_m=np.asarray(coarse.origin, dtype=np.float32),
+                    resolution_m=np.float32(coarse.resolution),
+                    states=states,
+                    ground_z_m=np.zeros(coarse.shape, dtype=np.float32),
+                    slope_deg=np.zeros(coarse.shape, dtype=np.float32),
+                    planning_cost=np.ones(coarse.shape, dtype=np.float32),
+                    fine_ground_z_m=np.zeros(fine.shape, dtype=np.float32),
+                    fine_resolution_m=np.float32(fine.resolution),
+                )
+                (run_dir / "map_config.json").write_text(json.dumps({
+                    "rover_radius_m": 0.40, "max_slope_deg": 18.0, "deployment_xy_enu_m": [2.0, 5.0],
+                }), encoding="utf-8")
+                (run_dir / "aerial_victims.json").write_text(json.dumps({
+                    "candidates": [{
+                        "id": 1, "mean_enu_m": list(target_xy),
+                        "covariance_enu": [[0.04, 0.0], [0.0, 0.04]],
+                        "views": 5, "mean_score": 0.78, "max_score": 0.85,
+                    }]
+                }), encoding="utf-8")
+
+                core = RoverMissionCore(
+                    run_dir, mode="rescue", planner_mode="igha_vctp",
+                    local_policy="rule", detector_mode="surrogate_rgbd",
+                    max_victims=1, timeout_s=60.0, gps_noise_m=0.0,
+                )
+                core.onboard_detector = _MockDetector(target_xy, score=0.82)
+                core.initialize(0.0, np.array([rover_xy[0], rover_xy[1], 0.0]), (0.0, 0.0, rover_yaw))
+                core.confirm_sweep_offsets_deg = [0.0]
+                core.confirm_reapproach_counts[1] = 1
+                core.confirm_phase = "settle"
+                core.confirm_settle_s = 0.0
+                core.confirm_settle_elapsed_s = 0.0
+                bgr = np.zeros((16, 16, 3), dtype=np.uint8)
+                depth = np.full((16, 16), 1.3, dtype=np.float32)
+
+                t = 10.0
+                for idx in range(25):
+                    t += 0.1
+                    stamp = frame_stamps[min(idx, len(frame_stamps) - 1)]
+                    _, _, done = core.step(
+                        t, 0.1, np.array([rover_xy[0], rover_xy[1], 0.0]),
+                        (0.0, 0.0, rover_yaw), np.array([0.0, 0.0]),
+                        bgr=bgr, depth=depth, rgb_stamp_s=stamp, depth_stamp_s=stamp,
+                        rgb_pose_xyz=np.array([rover_xy[0], rover_xy[1], 0.0]),
+                        rgb_rpy=(0.0, 0.0, rover_yaw),
+                    )
+                    if done:
+                        break
+                if core.telemetry_file is not None:
+                    core.telemetry_file.close()
+                return core.completed_legs, core.rescue_events
+
+        # Single repeated frame stamp -> only 1 distinct fresh hit -> INSUFFICIENT_CORROBORATION, 0 deliveries.
+        legs_1, evts_1 = _run_scenario(
+            [10.5] * 25, target_xy=(7.5, 5.0), rover_xy=(6.2, 5.0), rover_yaw=0.0,
+        )
+        self.assertEqual(len(legs_1), 0)
+        self.assertIn("INSUFFICIENT_CORROBORATION", evts_1[-1]["skip_reason"])
+
+        # Two+ distinct fresh stationary frames facing target -> valid confirmed delivery.
+        legs_2, evts_2 = _run_scenario(
+            [10.1 + 0.1 * i for i in range(25)], target_xy=(7.5, 5.0), rover_xy=(6.2, 5.0), rover_yaw=0.0,
+        )
+        self.assertEqual(len(legs_2), 1)
+        self.assertEqual(legs_2[0]["status"], "DELIVERED")
+        self.assertGreaterEqual(legs_2[0]["confirm_hits"], 2)
+
+        # Target behind chassis (yaw=pi) even with fresh frames -> TARGET_OUT_OF_CAMERA_FOV, 0 deliveries.
+        legs_fov, evts_fov = _run_scenario(
+            [10.1 + 0.1 * i for i in range(25)], target_xy=(7.5, 5.0), rover_xy=(6.2, 5.0), rover_yaw=math.pi,
+        )
+        self.assertEqual(len(legs_fov), 0)
+        self.assertEqual(evts_fov[-1]["skip_reason"], "TARGET_OUT_OF_CAMERA_FOV")
+
+    @unittest.skipUnless(HAS_SCIPY, "scipy required for RoverMissionCore")
+    def test_rover_mission_core_interframe_consistency_and_rgbd_sync_pairing(self):
+        import json
+        import tempfile
+        import numpy as np
+        from rover_nav_node import RoverMissionCore, pair_synced_rgbd_and_pose
+        from survey_map import FREE, Grid
+
+        # 1. Verify pair_synced_rgbd_and_pose selects pose at RGB acquisition time & pairs synced RGB+Depth.
+        rgb_h = [(10.0, "rgb10"), (10.5, "rgb105")]
+        dep_h = [(10.02, "dep10"), (10.51, "dep105")]
+        pose_h = [
+            (10.0, np.array([1.0, 2.0, 0.0]), (0.0, 0.0, 0.1)),
+            (10.5, np.array([1.5, 2.0, 0.0]), (0.0, 0.0, 0.2)),
+            (10.9, np.array([5.0, 5.0, 0.0]), (0.0, 0.0, 1.5)),  # newer callback pose must NOT overwrite 10.5
+        ]
+        paired = pair_synced_rgbd_and_pose(rgb_h, dep_h, pose_h, max_sync_skew_s=0.15, max_pose_skew_s=0.15)
+        self.assertIsNotNone(paired)
+        bgr_p, rs_p, dep_p, ds_p, p_xyz, p_rpy = paired
+        self.assertEqual((bgr_p, rs_p, dep_p, ds_p), ("rgb105", 10.5, "dep105", 10.51))
+        np.testing.assert_allclose(p_xyz, [1.5, 2.0, 0.0])
+        self.assertAlmostEqual(p_rpy[2], 0.2)
+        self.assertIsNone(pair_synced_rgbd_and_pose(rgb_h, dep_h, pose_h[-1:]))
+
+        class _SeqDetector:
+            def __init__(self, seq_xy):
+                self.seq = [np.asarray(p, dtype=float) for p in seq_xy]
+                self.i = 0
+
+            def localize(self, bgr, depth, pose_2d, pose_cov, rp):
+                pt = self.seq[min(self.i, len(self.seq) - 1)]
+                self.i += 1
+                return [dict(
+                    mean=pt.copy(), cov=np.diag([0.04, 0.04]),
+                    score=0.80, depth=float(np.linalg.norm(pt - pose_2d[:2])),
+                    bbox=[120, 90, 180, 150],
+                )]
+
+        def _run_pairs(pairs, det_seq, target_xy=(7.5, 5.0), rover_xy=(6.0, 5.0),
+                       has_capture_pose=True, verified_at=None):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                run_dir = Path(tmpdir)
+                coarse = Grid.from_bounds([[0.0, 0.0], [10.0, 10.0]], 0.5)
+                fine = Grid.from_bounds([[0.0, 0.0], [10.0, 10.0]], 0.125)
+                states = np.full(coarse.shape, FREE, dtype=np.int8)
+                np.savez(
+                    run_dir / "uav_map.npz",
+                    version=np.int32(1), frame="ENU",
+                    origin_xy_m=np.asarray(coarse.origin, dtype=np.float32),
+                    resolution_m=np.float32(coarse.resolution),
+                    states=states,
+                    ground_z_m=np.zeros(coarse.shape, dtype=np.float32),
+                    slope_deg=np.zeros(coarse.shape, dtype=np.float32),
+                    planning_cost=np.ones(coarse.shape, dtype=np.float32),
+                    fine_ground_z_m=np.zeros(fine.shape, dtype=np.float32),
+                    fine_resolution_m=np.float32(fine.resolution),
+                )
+                (run_dir / "map_config.json").write_text(json.dumps({
+                    "rover_radius_m": 0.40, "max_slope_deg": 18.0, "deployment_xy_enu_m": [2.0, 5.0],
+                }), encoding="utf-8")
+                (run_dir / "aerial_victims.json").write_text(json.dumps({
+                    "candidates": [{
+                        "id": 1, "mean_enu_m": list(target_xy),
+                        "covariance_enu": [[0.04, 0.0], [0.0, 0.04]],
+                        "views": 5, "mean_score": 0.78, "max_score": 0.85,
+                    }]
+                }), encoding="utf-8")
+
+                core = RoverMissionCore(
+                    run_dir, mode="rescue", planner_mode="igha_vctp",
+                    local_policy="rule", detector_mode="surrogate_rgbd",
+                    max_victims=1, timeout_s=60.0, gps_noise_m=0.0,
+                )
+                core.onboard_detector = _SeqDetector(det_seq)
+                core.initialize(0.0, np.array([rover_xy[0], rover_xy[1], 0.0]), (0.0, 0.0, 0.0))
+                core.confirm_phase = "settle"
+                core.confirm_settle_s = 0.0
+                core.confirm_settle_elapsed_s = 0.0
+                if verified_at is not None:
+                    core.controller.report.status = "ARRIVED"
+                    core.current_leg["delivery_confirmation"] = dict(
+                        time_s=verified_at, hits=2,
+                        fused=dict(confirmed=True, fused_xy_m=list(target_xy), rover_score=0.86,
+                                   fused_cov_enu=[[0.04, 0.0], [0.0, 0.04]]),
+                    )
+                bgr = np.zeros((16, 16, 3), dtype=np.uint8)
+                depth = np.full((16, 16), 1.5, dtype=np.float32)
+
+                for now_s, rs, ds in pairs:
+                    _, _, done = core.step(
+                        now_s, 0.1, np.array([rover_xy[0], rover_xy[1], 0.0]),
+                        (0.0, 0.0, 0.0), np.array([0.0, 0.0]),
+                        bgr=bgr, depth=depth, rgb_stamp_s=rs, depth_stamp_s=ds,
+                        rgb_pose_xyz=(np.array([rover_xy[0], rover_xy[1], 0.0])
+                                      if has_capture_pose else None),
+                        rgb_rpy=(0.0, 0.0, 0.0) if has_capture_pose else None,
+                    )
+                    if done:
+                        break
+                if core.telemetry_file is not None:
+                    core.telemetry_file.close()
+                return core.completed_legs, core.rescue_events
+
+        # 2a. Codex P1 #2 Negative: Two detections 1.04 m apart (both valid vs aerial target) -> REJECTED.
+        seq_25 = [(10.1 + 0.1 * i, 10.1 + 0.1 * i, 10.1 + 0.1 * i) for i in range(25)]
+        # Only feed 2 distinct frames during settle (at t=10.6 and t=10.8), keeping stamps frozen thereafter.
+        two_pair_stream = [
+            (10.1 + 0.1 * i,
+             10.6 if i < 7 else 10.8,
+             10.6 if i < 7 else 10.8)
+            for i in range(25)
+        ]
+        legs_far, evts_far = _run_pairs(two_pair_stream, [(6.98, 5.0), (8.02, 5.0)])
+        self.assertEqual(len(legs_far), 0)
+        self.assertIn("INCONSISTENT_ONBOARD_HITS", evts_far[-1]["skip_reason"])
+
+        # 2b. Codex P1 #2 Positive: Same person (0.12 m apart) across 2 distinct synced pairs -> DELIVERED.
+        legs_same, evts_same = _run_pairs(two_pair_stream, [(7.44, 5.0), (7.56, 5.0)])
+        self.assertEqual(len(legs_same), 1)
+        self.assertEqual(legs_same[0]["status"], "DELIVERED")
+
+        # 3a. Codex P1 #3 Double-count bug: Two RGB frames sharing ONE depth frame -> hits=1, 0 deliveries.
+        shared_depth_stream = [
+            (10.1 + 0.1 * i,
+             10.6 if i < 7 else 10.8,
+             10.6)  # depth stamp NEVER advances!
+            for i in range(25)
+        ]
+        legs_sh, evts_sh = _run_pairs(shared_depth_stream, [(7.50, 5.0), (7.50, 5.0)])
+        self.assertEqual(len(legs_sh), 0)
+        self.assertIn("INSUFFICIENT_CORROBORATION", evts_sh[-1]["skip_reason"])
+
+        # 3b. Codex P1 #3 Dropped valid frame bug: RGB 10.6 arrives before matching depth (depth=10.0 -> skew),
+        #     then matching depth=10.6 arrives on next tick -> must NOT drop 10.6, then pair (10.8, 10.8) delivers!
+        late_depth_stream = []
+        for i in range(25):
+            t = 10.1 + 0.1 * i
+            if i < 5:
+                late_depth_stream.append((t, 10.6, 10.0))  # RGB ahead, depth stale (skew 0.6s)
+            elif i == 5:
+                late_depth_stream.append((t, 10.6, 10.0))  # settle=0.6s: skew -> must NOT consume 10.6!
+            elif i == 6:
+                late_depth_stream.append((t, 10.6, 10.6))  # matching depth arrives -> valid hit #1!
+            else:
+                late_depth_stream.append((t, 10.8, 10.8))  # valid hit #2!
+        legs_late, _ = _run_pairs(late_depth_stream, [(7.50, 5.0), (7.50, 5.0)])
+        self.assertEqual(len(legs_late), 1)
+        self.assertEqual(legs_late[0]["status"], "DELIVERED")
+
+        positions = [(7.50, 5.0), (7.50, 5.0)]
+        legs_no_pose, events_no_pose = _run_pairs(seq_25, positions, has_capture_pose=False)
+        self.assertEqual(legs_no_pose, [])
+        self.assertEqual(events_no_pose[-1]["skip_reason"], "CAPTURE_POSE_UNAVAILABLE")
+
+        from unittest.mock import patch
+
+        with (
+            patch("rover_nav_node.plan_closer_delivery_reapproach", return_value=None) as closer,
+            patch("rover_nav_node.plan_local_observation_approach", return_value=None),
+        ):
+            legs_outside, events_outside = _run_pairs(two_pair_stream, positions, rover_xy=(5.63, 5.0))
+        closer.assert_called_once()
+        self.assertEqual(legs_outside, [])
+        self.assertEqual([event["type"] for event in events_outside], ["report", "DELIVERY_WITHHELD"])
+        self.assertEqual(events_outside[-1]["reason"], "DELIVERY_DISTANCE_EXCEEDED")
+
+        legs_recent, _ = _run_pairs(seq_25, positions, has_capture_pose=False, verified_at=8.0)
+        self.assertEqual(len(legs_recent), 1)
+        legs_old, _ = _run_pairs(seq_25, positions, has_capture_pose=False, verified_at=-40.0)
+        self.assertEqual(legs_old, [])
+
+    @unittest.skipUnless(HAS_SCIPY, "scipy required for RoverMissionCore and rescue_mission")
+    def test_confirmation_yaw_sweep_sunken_los_and_unified_replan_goal(self):
+        import json
+        import tempfile
+        import numpy as np
+        from rescue_mission import select_victim_approach_point
+        from local_policy import LocalPolicyExperiment
+        from route_tracker import OnboardObstacleMap, RouteNavigationController, wrap_angle
+        from rover_nav_node import RoverMissionCore
+        from survey_map import BLOCKED, FREE, UNKNOWN, Grid
+        from vctp import FineTerrainSurface, VctpChecker
+
+        # 1. Unified replan terminal pose: controller.goal_xy must match audited route[-1].
+        coarse = Grid.from_bounds([[0.0, 0.0], [10.0, 10.0]], 0.5)
+        fine = Grid.from_bounds([[0.0, 0.0], [10.0, 10.0]], 0.125)
+        states = np.full(coarse.shape, FREE, dtype=np.int8)
+        fine_z = np.zeros(fine.shape, dtype=float)
+        vctp = VctpChecker(FineTerrainSurface(fine, fine_z, coarse, states))
+        omap = OnboardObstacleMap(coarse, states, np.zeros(coarse.shape), np.ones(coarse.shape), rover_radius_m=0.40)
+        replan_order = []
+        replan = omap.replan_with_audit
+
+        def timed_replan(*args, **kwargs):
+            replan_order.append("plan")
+            return replan(*args, **kwargs)
+
+        omap.replan_with_audit = timed_replan
+        ctrl = RouteNavigationController(
+            onboard_map=omap,
+            initial_route_xy=[[2.0, 5.0], [8.0, 5.0]],
+            goal_xy=[8.0, 5.0],
+            goal_tolerance_m=0.28,
+            vctp=vctp,
+            before_replan=lambda: replan_order.append("stop"),
+        )
+        ctrl._current_yaw = 0.0
+        obs = np.array([[5.0, 5.0]], dtype=float)
+        omap.update(np.array([2.0, 5.0]), obs, np.empty((0, 2)))
+        ok, _ = ctrl._attempt_replan(1.0, np.array([2.0, 5.0]), obs, "TEST_OBSTACLE")
+        self.assertTrue(ok)
+        self.assertEqual(replan_order, ["stop", "plan"])
+        np.testing.assert_allclose(ctrl.goal_xy, ctrl.route_xy[-1], atol=1e-9)
+        self.assertLessEqual(float(np.linalg.norm(ctrl.goal_xy - ctrl.original_goal_xy)), 0.22 + 1e-6)
+
+        # 2. Sunken gully terrain-LOS approach selection: avoids protruding bank lip without truth access.
+        g_states = np.full(coarse.shape, FREE, dtype=np.int8)
+        g_fine_z = np.full(fine.shape, 2.0, dtype=float)
+        g_surf_z = np.full(coarse.shape, 2.0, dtype=float)
+        v_xy = np.array([5.0, 5.0])
+        g_states[coarse.cell(v_xy)] = UNKNOWN
+        g_surf_z[coarse.cell(v_xy)] = 0.85  # Victim 1.15 m down inside gully
+        # Make north side (y > 5.2) keep high lip close to victim, while south side drops immediately into gully.
+        for r in range(fine.shape[0]):
+            for c in range(fine.shape[1]):
+                xy = fine.center((r, c))
+                if math.hypot(xy[0] - 5.0, xy[1] - 5.0) < 1.15 and xy[1] <= 5.15:
+                    g_fine_z[r, c] = np.nan
+                    g_states[coarse.cell(xy)] = UNKNOWN
+                    g_surf_z[coarse.cell(xy)] = 0.85
+        g_vctp = VctpChecker(FineTerrainSurface(fine, g_fine_z, coarse, g_states))
+        plan_los = select_victim_approach_point(
+            coarse, g_states, np.ones(coarse.shape), [5.0, 2.0], v_xy, 0.40,
+            vctp=g_vctp, planner_mode="astar", surface_z_m=g_surf_z,
+        )
+        self.assertEqual(plan_los["status"], "PLANNED")
+        self.assertTrue(plan_los.get("sunken_target"))
+        self.assertLess(plan_los["approach_xy_m"][1], 5.0)
+        plan_aligned = select_victim_approach_point(
+            coarse, g_states, np.ones(coarse.shape), [5.0, 2.0], v_xy, 0.40,
+            vctp=g_vctp, planner_mode="igha_vctp", surface_z_m=g_surf_z, allow_reverse=False,
+        )
+        self.assertEqual(plan_aligned["planner"], "astar_aligned_approach")
+        self.assertTrue(plan_aligned["vctp_audit"]["all_passed"])
+        prior, end = np.asarray(plan_aligned["route_xy_m"][-2:])
+        np.testing.assert_allclose(end, plan_aligned["approach_xy_m"])
+        a = math.atan2(*(end - prior)[::-1])
+        b = math.atan2(*(v_xy - end)[::-1])
+        self.assertAlmostEqual(wrap_angle(a - b), 0.0)
+
+        # 3. Confirmation yaw sweep: 0 deg misses horizontal silhouette, +22 deg gets >=2 hits -> DELIVERED;
+        #    empty grass gets NO_DETECTION on all sweeps -> 0 deliveries.
+        class _AngleSensitiveDetector:
+            def __init__(self, target_xy, hit_on_positive_offset=True):
+                self.target_xy = np.asarray(target_xy, dtype=float)
+                self.hit_on_positive_offset = hit_on_positive_offset
+
+            def localize(self, bgr, depth, pose_2d, pose_cov, rp):
+                base_yaw = math.atan2(self.target_xy[1] - pose_2d[1], self.target_xy[0] - pose_2d[0])
+                off_deg = math.degrees(wrap_angle(pose_2d[2] - base_yaw))
+                if self.hit_on_positive_offset and 14.0 <= off_deg <= 30.0:
+                    return [dict(
+                        mean=self.target_xy.copy(), cov=np.diag([0.04, 0.04]),
+                        score=0.81, depth=float(np.linalg.norm(self.target_xy - pose_2d[:2])),
+                        bbox=[80, 90, 180, 155],
+                    )]
+                return []
+
+        def _run_sweep_case(hit_on_positive_offset):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                run_dir = Path(tmpdir)
+                np.savez(
+                    run_dir / "uav_map.npz",
+                    version=np.int32(1), frame="ENU",
+                    origin_xy_m=np.asarray(coarse.origin, dtype=np.float32),
+                    resolution_m=np.float32(coarse.resolution),
+                    states=states,
+                    ground_z_m=np.zeros(coarse.shape, dtype=np.float32),
+                    slope_deg=np.zeros(coarse.shape, dtype=np.float32),
+                    planning_cost=np.ones(coarse.shape, dtype=np.float32),
+                    fine_ground_z_m=np.zeros(fine.shape, dtype=np.float32),
+                    fine_resolution_m=np.float32(fine.resolution),
+                )
+                (run_dir / "map_config.json").write_text(json.dumps({
+                    "rover_radius_m": 0.40, "max_slope_deg": 18.0, "deployment_xy_enu_m": [2.0, 5.0],
+                }), encoding="utf-8")
+                (run_dir / "aerial_victims.json").write_text(json.dumps({
+                    "candidates": [{
+                        "id": 11, "mean_enu_m": [7.5, 5.0],
+                        "covariance_enu": [[0.04, 0.0], [0.0, 0.04]],
+                        "views": 3, "mean_score": 0.72, "max_score": 0.80,
+                    }]
+                }), encoding="utf-8")
+                core = RoverMissionCore(
+                    run_dir, mode="rescue", planner_mode="astar",
+                    local_policy="rule", detector_mode="surrogate_rgbd",
+                    max_victims=1, timeout_s=20.0, gps_noise_m=0.0,
+                )
+                core.onboard_detector = _AngleSensitiveDetector([7.5, 5.0], hit_on_positive_offset)
+                core.experiment = LocalPolicyExperiment("rule")
+                core.initialize(0.0, np.array([6.15, 5.0, 0.0]), (0.0, 0.0, 0.0))
+                leg = {**core.current_leg, "sunken_target": True}
+                core._activate_rescue_leg(leg, [leg], np.array([6.15, 5.0]), 0.0)
+                self.assertEqual(core.controller.goal_tolerance_m, 0.20)
+                self.assertEqual(core.experiment.expert.goal_tolerance_m, 0.20)
+                core.confirm_phase = "turn"
+                core.confirm_sweep_idx = 0
+                bgr = np.zeros((16, 16, 3), dtype=np.uint8)
+                depth = np.full((16, 16), 1.35, dtype=np.float32)
+                yaw = 0.0
+                for step_i in range(120):
+                    t = 1.0 + 0.1 * step_i
+                    _, w_cmd, done = core.step(
+                        t, 0.1, np.array([6.15, 5.0, 0.0]), (0.0, 0.0, yaw),
+                        np.array([0.0, 0.0]), bgr=bgr, depth=depth,
+                        rgb_stamp_s=t, depth_stamp_s=t,
+                        rgb_pose_xyz=np.array([6.15, 5.0, 0.0]), rgb_rpy=(0.0, 0.0, yaw),
+                    )
+                    yaw = wrap_angle(yaw + 0.1 * w_cmd)
+                    if done:
+                        break
+                if core.telemetry_file is not None:
+                    core.telemetry_file.close()
+                return core.completed_legs, core.rescue_events
+
+        legs_pos, _ = _run_sweep_case(True)
+        self.assertEqual(len(legs_pos), 1)
+        self.assertEqual(legs_pos[0]["status"], "DELIVERED")
+
+        legs_neg, evts_neg = _run_sweep_case(False)
+        self.assertEqual(len(legs_neg), 0)
+        self.assertNotIn("delivery", [e["type"] for e in evts_neg])
+        self.assertEqual(evts_neg[-1]["skip_reason"], "NO_DETECTION")
+
 
 if __name__ == "__main__":
     unittest.main()

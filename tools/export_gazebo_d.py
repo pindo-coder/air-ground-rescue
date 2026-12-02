@@ -343,10 +343,15 @@ def add_valley_mist_banks(world, output, terrain, grid, seed=71):
 
 def add_fog_emitter(link, name, texture, center, size, particle_width, rate, lifetime,
                     scale_rate=0.15, min_velocity=0.05, max_velocity=0.16):
+    # Ogre2 AreaEmitter emits along local +X with (width, height, depth) mapped to local
+    # (Y, Z, X). Pitching by -pi/2 points local +X straight UP (+Z) so particles drift
+    # gently upward (never downward into the ground) and SDF size=(world_dy, world_dx, world_dz)
+    # maps exactly to world (X=world_dx, Y=world_dy, Z=world_dz).
+    world_dx, world_dy, world_dz = size
     emitter = element(link, "particle_emitter", name=name, type="box")
     for tag, value in (
-        ("pose", number_list((*center, 0, 0, 0))),
-        ("emitting", "true"), ("size", number_list(size)),
+        ("pose", number_list((*center, 0, -math.pi / 2.0, 0))),
+        ("emitting", "true"), ("size", number_list((world_dy, world_dx, world_dz))),
         ("particle_size", number_list((particle_width,) * 3)),
         ("rate", str(rate)), ("lifetime", str(lifetime)),
         ("min_velocity", str(min_velocity)), ("max_velocity", str(max_velocity)),
@@ -360,7 +365,15 @@ def add_fog_emitter(link, name, texture, center, size, particle_width, rate, lif
 
 
 def add_valley_fog(world, output, terrain, grid):
-    """Use local relief for overlapping ground mist, with a fainter haze above the valley."""
+    """Build sensor-safe elevated valley mist, overhead haze, and perimeter mountain fog.
+
+    Gazebo Harmonic's Ogre2 particle shader ignores particle_scatter_ratio=0 and renders
+    particles intersecting the rover's LiDAR/RGB-D height band (0.15-1.45 m) as phantom
+    obstacles. Elevating interior mist/haze emitters strictly above local terrain + rover
+    clearance (>= 2.1 m bottom edge) while placing full-height perimeter rim fog outside
+    the playable bounds preserves heavy visual fog for both aerial and ground RGB cameras
+    without corrupting rover LiDAR or RGB-D obstacle extraction.
+    """
     ground_texture = "valley_fog.png"
     haze_texture = "valley_haze.png"
     write_fog_texture(output / ground_texture, peak_alpha=72, seed=17)
@@ -375,29 +388,51 @@ def add_valley_fog(world, output, terrain, grid):
     nx, ny, dx, dy, heights = grid
     x, y, z = terrain.fields["translation"]
     columns, rows = 4, 3
-    low_ground = []
     for row in range(rows):
         j0, j1 = row * (ny - 1) // rows, (row + 1) * (ny - 1) // rows
         for column in range(columns):
             i0, i1 = column * (nx - 1) // columns, (column + 1) * (nx - 1) // columns
-            samples = sorted(heights[j * nx + i] for j in range(j0, j1 + 1)
-                             for i in range(i0, i1 + 1))
-            # Use the lower quartile so mist pools in hollows and leaves ridge tops exposed.
-            floor = z + samples[len(samples) // 4]
-            low_ground.append(floor)
+            tile_top = z + max(heights[j * nx + i] for j in range(j0, j1 + 1)
+                               for i in range(i0, i1 + 1))
+            # End-of-life particle radius = 0.5 * (4.2 + 0.08 * 11) = 2.54 m, box half-z = 0.9 m
+            # -> lowest particle edge >= tile_top + 2.36 m (strictly above rover LiDAR/RGB-D band).
             add_fog_emitter(
                 link, f"ground_mist_{row}_{column}", ground_texture,
-                (x + (i0 + i1) * dx / 2, y + (j0 + j1) * dy / 2, floor + 2.0),
-                ((i1 - i0) * dx * 1.25, (j1 - j0) * dy * 1.25, 4.2),
-                particle_width=6.2, rate=14, lifetime=12, scale_rate=0.16,
+                (x + (i0 + i1) * dx / 2, y + (j0 + j1) * dy / 2, tile_top + 5.8),
+                ((i1 - i0) * dx * 1.12, (j1 - j0) * dy * 1.12, 1.8),
+                particle_width=4.2, rate=24, lifetime=11, scale_rate=0.08,
+                min_velocity=0.04, max_velocity=0.10,
             )
 
     sx, sy = (nx - 1) * dx, (ny - 1) * dy
-    haze_base = sorted(low_ground)[len(low_ground) // 2]
+    sorted_h = sorted(heights)
+    valley_p95 = z + sorted_h[min(len(sorted_h) - 1, int(0.95 * len(sorted_h)))]
+    # End-of-life particle radius = 0.5 * (8.2 + 0.10 * 10) = 4.6 m, box half-z = 1.2 m
+    # -> lowest particle edge >= valley_p95 + 2.4 m.
     add_fog_emitter(
-        link, "valley_haze", haze_texture, (x + sx / 2, y + sy / 2, haze_base + 7.5),
-        (sx, sy, 6.5), particle_width=10.5, rate=22, lifetime=12, scale_rate=0.18,
+        link, "valley_haze", haze_texture, (x + sx / 2, y + sy / 2, valley_p95 + 8.2),
+        (sx, sy, 2.4), particle_width=8.2, rate=36, lifetime=10, scale_rate=0.10,
+        min_velocity=0.04, max_velocity=0.10,
     )
+
+    # Full-height perimeter mountain fog placed strictly outside the playable terrain bounds
+    # (inner particle edge stays >= 2.5 m outside playable borders) so the distant horizon
+    # stays heavily fog-shrouded without ever entering active rover corridors.
+    rim_margin = 13.0
+    rim_depth = 10.0
+    rim_z = z + sorted_h[len(sorted_h) // 2] + 4.0
+    for k, (px, py, rsx, rsy) in enumerate((
+        (x - rim_margin, y + sy / 2, rim_depth, sy + 2.0 * rim_margin),
+        (x + sx + rim_margin, y + sy / 2, rim_depth, sy + 2.0 * rim_margin),
+        (x + sx / 2, y - rim_margin, sx + 2.0 * rim_margin, rim_depth),
+        (x + sx / 2, y + sy + rim_margin, sx + 2.0 * rim_margin, rim_depth),
+    )):
+        add_fog_emitter(
+            link, f"rim_fog_{k}", ground_texture,
+            (px, py, rim_z), (rsx, rsy, 5.0),
+            particle_width=9.5, rate=20, lifetime=12, scale_rate=0.12,
+            min_velocity=0.03, max_velocity=0.09,
+        )
 
 
 def add_dynamic_crossing(world):

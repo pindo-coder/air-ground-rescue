@@ -1,0 +1,137 @@
+{
+  "bounds_enu_m": [
+    [
+      -42,
+      -30
+    ],
+    [
+      42,
+      30
+    ]
+  ],
+  "resolution_m": 0.5,
+  "ground_seed_xy_enu_m": [
+    -20.25,
+    -12.25
+  ],
+  "deployment_xy_enu_m": [
+    -20.25,
+    -13.25
+  ],
+  "route_goals": [
+    {
+      "id": "valley",
+      "label": "\u7ed5\u8fc7\u51b2\u6c9f\u81f3\u4e1c\u4fa7\u63a5\u8fd1\u70b9",
+      "xy_enu_m": [
+        14.25,
+        -9.75
+      ]
+    },
+    {
+      "id": "north",
+      "label": "\u7ed5\u5761\u81f3\u5317\u4fa7\u89c2\u5bdf\u70b9",
+      "xy_enu_m": [
+        0.25,
+        18.75
+      ]
+    },
+    {
+      "id": "forest",
+      "label": "\u6797\u4e0b\u5f85\u6838\u5b9e\u70b9",
+      "xy_enu_m": [
+        -15.25,
+        -2.25
+      ]
+    }
+  ],
+  "rover_radius_m": 0.4,
+  "max_slope_deg": 18,
+  "sample_stride_px": 3,
+  "refinement": {
+    "patch_count": 3,
+    "patch_radius_m": 3.5,
+    "angle_from_vertical_deg": 37.0,
+    "altitude_enu_m": 17.0,
+    "transfer_speed_mps": 7.0,
+    "strategy": "route_value"
+  },
+  "flight": {
+    "waypoints_xy_enu_m": [
+      [
+        -40,
+        -28.5
+      ],
+      [
+        40,
+        -28.5
+      ],
+      [
+        40,
+        -21.375
+      ],
+      [
+        -40,
+        -21.375
+      ],
+      [
+        -40,
+        -14.25
+      ],
+      [
+        40,
+        -14.25
+      ],
+      [
+        40,
+        -7.125
+      ],
+      [
+        -40,
+        -7.125
+      ],
+      [
+        -40,
+        0
+      ],
+      [
+        40,
+        0
+      ],
+      [
+        40,
+        7.125
+      ],
+      [
+        -40,
+        7.125
+      ],
+      [
+        -40,
+        14.25
+      ],
+      [
+        40,
+        14.25
+      ],
+      [
+        40,
+        21.375
+      ],
+      [
+        -40,
+        21.375
+      ],
+      [
+        -40,
+        28.5
+      ],
+      [
+        40,
+        28.5
+      ]
+    ],
+    "speed_mps": 5,
+    "altitude_enu_m": 19
+  },
+  "flight_end_s": 156
+}

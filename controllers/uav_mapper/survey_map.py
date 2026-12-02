@@ -127,6 +127,92 @@ def fill_fine_free_pinholes(grid, fine_z, coarse_ground_z, states, subdiv=4):
     return out
 
 
+def despike_fine_ground(fine_z, orth_gate_m=0.075, diag_gate_m=0.078,
+                        max_residual_m=0.060, max_spike_m=0.075, passes=2,
+                        protected_mask=None):
+    """Edge- and slope-preserving 3x3 symmetric-pair denoiser for fine ground elevation.
+
+    Suppresses isolated sub-belly-clearance pixel jitter (e.g. +/-4-6 cm foggy depth noise
+    on 0.125 m fine cells that fabricates >18 deg pitch spikes across a 0.30 m wheelbase)
+    while strictly preserving:
+      - UNKNOWN / BLOCKED NaN masks untouched (never fills NaN cells),
+      - cells marked True in `protected_mask` (e.g. multi-view consistent observations),
+      - planar slopes of any steepness (0.000 m bias, even adjacent to NaN borders),
+      - real micro-obstacles >=0.09 m (including 1x1 0.10 m bumps, >=2x2 rocks, and steps)
+        because all spike/pair gates stay strictly below BELLY_HEIGHT_M (0.090 m).
+    """
+    z = np.asarray(fine_z, dtype=np.float32).copy()
+    valid = np.isfinite(z)
+    if not np.any(valid):
+        return z
+    if protected_mask is not None:
+        prot = np.asarray(protected_mask, dtype=bool)
+        if prot.shape != z.shape:
+            raise ValueError(f"protected_mask shape {prot.shape} != fine_z shape {z.shape}")
+        mutable = valid & (~prot)
+    else:
+        mutable = valid
+
+    # Step 1: Suppress isolated 1-pixel spikes/pits strictly below belly-clearance height.
+    # A >=2x2 rock has >=3 same-height neighbors so it is never a strict local extremum;
+    # a 1x1 >=0.09 m bump exceeds max_spike_m (0.075 m) and is never clamped.
+    padded = np.pad(z, 1, mode="constant", constant_values=np.nan)
+    nbrs = np.stack([
+        padded[0:-2, 0:-2], padded[0:-2, 1:-1], padded[0:-2, 2:],
+        padded[1:-1, 0:-2],                     padded[1:-1, 2:],
+        padded[2:,   0:-2], padded[2:,   1:-1], padded[2:,   2:],
+    ], axis=0)
+    nbr_fin = np.isfinite(nbrs)
+    n_valid = nbr_fin.sum(axis=0)
+    nbr_max = np.where(nbr_fin, nbrs, -np.inf).max(axis=0)
+    nbr_min = np.where(nbr_fin, nbrs, np.inf).min(axis=0)
+    cand_hi = mutable & (n_valid >= 5) & (z > nbr_max + 0.015)
+    cand_lo = mutable & (n_valid >= 5) & (z < nbr_min - 0.015)
+    cand_any = cand_hi | cand_lo
+    if np.any(cand_any):
+        sub_nbrs = nbrs[:, cand_any]
+        sub_med = np.nanmedian(sub_nbrs, axis=0)
+        sub_z = z[cand_any]
+        sub_hi = cand_hi[cand_any] & ((sub_z - sub_med) <= max_spike_m)
+        sub_lo = cand_lo[cand_any] & ((sub_med - sub_z) <= max_spike_m)
+        sub_new = sub_z.copy()
+        if np.any(sub_hi):
+            sub_new[sub_hi] = 0.5 * (nbr_max[cand_any][sub_hi] + sub_med[sub_hi])
+        if np.any(sub_lo):
+            sub_new[sub_lo] = 0.5 * (nbr_min[cand_any][sub_lo] + sub_med[sub_lo])
+        z[cand_any] = sub_new.astype(np.float32)
+
+    # Step 2: Symmetric opposite-pair range-gated smoothing.
+    # Midpoints 0.5*(z+ + z-) are unbiased on any linear slope and skip one-sided NaN borders.
+    pairs = (
+        ((-1, 0), (1, 0), 1.0, float(orth_gate_m)),
+        ((0, -1), (0, 1), 1.0, float(orth_gate_m)),
+        ((-1, -1), (1, 1), 0.7, float(diag_gate_m)),
+        ((-1, 1), (1, -1), 0.7, float(diag_gate_m)),
+    )
+    h, w = z.shape
+    z64 = z.astype(float)
+    for _ in range(int(passes)):
+        p = np.pad(z64, 1, mode="constant", constant_values=np.nan)
+        num = np.where(valid, z64, 0.0)
+        den = np.where(valid, 1.0, 0.0)
+        for (dr1, dc1), (dr2, dc2), wt, gate in pairs:
+            z1 = p[1 + dr1 : 1 + dr1 + h, 1 + dc1 : 1 + dc1 + w]
+            z2 = p[1 + dr2 : 1 + dr2 + h, 1 + dc2 : 1 + dc2 + w]
+            both_ok = mutable & np.isfinite(z1) & np.isfinite(z2)
+            mid = np.where(both_ok, 0.5 * (z1 + z2), 0.0)
+            ok = (
+                both_ok
+                & (np.abs(np.where(both_ok, z1 - z64, 0.0)) <= gate)
+                & (np.abs(np.where(both_ok, z2 - z64, 0.0)) <= gate)
+                & (np.abs(np.where(both_ok, mid - z64, 0.0)) <= max_residual_m)
+            )
+            num = np.where(ok, num + wt * mid, num)
+            den = np.where(ok, den + wt, den)
+        z64 = np.where(mutable, num / np.maximum(den, 1e-9), z64)
+    return z64.astype(np.float32)
+
+
 def compose_fine_ground(grid, fine_views, states, coarse_ground_z, subdiv=4, max_offset_m=0.45):
     """Fuse multi-view fine surfaces on confirmed FREE cells; keep UNKNOWN/BLOCKED as NaN."""
     fine_shape = (grid.shape[0] * subdiv, grid.shape[1] * subdiv)
@@ -140,7 +226,14 @@ def compose_fine_ground(grid, fine_views, states, coarse_ground_z, subdiv=4, max
     in_band &= np.abs(stack - coarse_z_up[None, :, :]) <= max_offset_m
     masked = np.ma.array(stack, mask=~in_band)
     fine_z = np.ma.median(masked, axis=0).filled(np.nan).astype(np.float32)
-    return fill_fine_free_pinholes(grid, fine_z, coarse_ground_z, states, subdiv=subdiv)
+    # Protect cells observed consistently across >=2 independent views (spread <= 0.045 m)
+    # so real micro-obstacles confirmed by multiple aerial viewpoints are never despiked.
+    obs_count = in_band.sum(axis=0)
+    view_max = np.where(in_band, stack, -np.inf).max(axis=0)
+    view_min = np.where(in_band, stack, np.inf).min(axis=0)
+    consistent_mask = (obs_count >= 2) & ((view_max - view_min) <= 0.045)
+    filled = fill_fine_free_pinholes(grid, fine_z, coarse_ground_z, states, subdiv=subdiv)
+    return despike_fine_ground(filled, protected_mask=consistent_mask)
 
 
 def connected_ground(grid, surface, stable, seed_xy, max_slope_deg=17.0):

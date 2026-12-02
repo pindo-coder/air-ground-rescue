@@ -11,7 +11,7 @@ import math
 from time import perf_counter
 
 import numpy as np
-from scipy.ndimage import binary_dilation, distance_transform_edt
+from scipy.ndimage import binary_dilation, distance_transform_edt, label
 
 from survey_map import BLOCKED, FREE, NEIGHBORS, UNKNOWN, Grid
 from survey_refinement import select_dynamic_patches
@@ -742,7 +742,8 @@ class OnboardObstacleMap:
         return False
 
     def replan_with_audit(self, rover_xy, goal_xy, local_obstacles_enu=None,
-                          vctp=None, start_yaw=None, max_vctp_retries=3):
+                          vctp=None, start_yaw=None, max_vctp_retries=3,
+                          goal_tol_m=0.22):
         """Replan on 0.125 m confirmed-FREE grid with uncached PATH+SWEEP VCTP hard vetting.
 
         Returns `(route_xy or None, reason_str, audit_meta_dict)`.
@@ -770,6 +771,17 @@ class OnboardObstacleMap:
 
         def _generate_candidate(mask_try):
             nonlocal last_direct_err
+            # A diagonal transition requires both adjacent cardinal cells to be open,
+            # so only cells in the goal's cardinal component can reach it.
+            if not self.fine_grid.contains(goal_fcell) or not mask_try[goal_fcell]:
+                last_direct_err = "Goal has no confirmed space for the rover footprint."
+                return None, None
+            components, _ = label(mask_try)
+            goal_component = components[goal_fcell]
+            if self.fine_grid.contains(rover_fcell) and mask_try[rover_fcell]:
+                if components[rover_fcell] != goal_component:
+                    last_direct_err = "No route on currently confirmed terrain."
+                    return None, None
             try:
                 raw = _astar_on_mask(self.fine_grid, mask_try, rover_xy, goal_xy, plan_cost)
                 thinned = self._thin_route(raw, spacing_m=0.25)
@@ -784,7 +796,7 @@ class OnboardObstacleMap:
                     for dr in range(-5, 6):
                         for dc in range(-5, 6):
                             cand = (rover_fcell[0] + dr, rover_fcell[1] + dc)
-                            if self.fine_grid.contains(cand) and mask_try[cand]:
+                            if self.fine_grid.contains(cand) and components[cand] == goal_component:
                                 center = self.fine_grid.center(cand)
                                 d = float(np.linalg.norm(center - rover_xy))
                                 if d <= 0.70 and self._segment_confirmed_free(rover_xy, center, local_obstacles_enu):
@@ -877,6 +889,7 @@ class OnboardObstacleMap:
             except Exception:
                 plan_igha_star = None
             if plan_igha_star is not None:
+                eff_goal_tol = max(0.08, float(goal_tol_m))
                 ig_res = plan_igha_star(
                     self.grid,
                     self.prior_states,
@@ -885,6 +898,7 @@ class OnboardObstacleMap:
                     goal_xy,
                     self.rover_radius_m,
                     start_yaw=(0.0 if start_yaw is None else float(start_yaw)),
+                    goal_tol_m=eff_goal_tol,
                     max_expansions=4500,
                     fine_usable_mask=usable,
                     fine_grid=self.fine_grid,
@@ -896,20 +910,26 @@ class OnboardObstacleMap:
                         and bool(ig_vctp.get("dense_all_passed"))
                         and bool(ig_vctp.get("full_hard_verified"))):
                     ig_route = np.asarray(ig_res["route_xy_m"], dtype=float)
-                    elapsed_ms = round((perf_counter() - t0) * 1000.0, 3)
-                    meta = dict(
-                        vctp_audited=True,
-                        vctp_all_passed=True,
-                        entry_transition_verified=bool(ig_vctp.get("entry_transition_verified", False)),
-                        full_hard_verified=bool(ig_vctp.get("full_hard_verified", False)),
-                        retries=attempts_run,
-                        detail="REPLANNED_IGHA_VCTP",
-                        uses_newly_freed=self._route_uses_newly_freed(ig_route),
-                        elapsed_ms=elapsed_ms,
-                        audit=ig_vctp,
+                    term_err_m = float(np.linalg.norm(ig_route[-1] - goal_xy)) if len(ig_route) else math.inf
+                    if term_err_m <= eff_goal_tol + 1e-6:
+                        elapsed_ms = round((perf_counter() - t0) * 1000.0, 3)
+                        meta = dict(
+                            vctp_audited=True,
+                            vctp_all_passed=True,
+                            entry_transition_verified=bool(ig_vctp.get("entry_transition_verified", False)),
+                            full_hard_verified=bool(ig_vctp.get("full_hard_verified", False)),
+                            retries=attempts_run,
+                            detail="REPLANNED_IGHA_VCTP",
+                            terminal_goal_error_m=round(term_err_m, 4),
+                            uses_newly_freed=self._route_uses_newly_freed(ig_route),
+                            elapsed_ms=elapsed_ms,
+                            audit=ig_vctp,
+                        )
+                        self.last_replan_audit = meta
+                        return ig_route, "REPLANNED_IGHA_VCTP", meta
+                    last_vctp_reason = (
+                        f"REPLAN_TERMINAL_OUT_OF_TOLERANCE({term_err_m:.3f}m>{eff_goal_tol:.2f}m)"
                     )
-                    self.last_replan_audit = meta
-                    return ig_route, "REPLANNED_IGHA_VCTP", meta
 
         elapsed_ms = round((perf_counter() - t0) * 1000.0, 3)
         if last_vctp_reason is not None:
@@ -957,11 +977,12 @@ class OnboardObstacleMap:
         return None, reason, meta
 
     def replan(self, rover_xy, goal_xy, local_obstacles_enu=None,
-               vctp=None, start_yaw=None, max_vctp_retries=3):
+               vctp=None, start_yaw=None, max_vctp_retries=3, goal_tol_m=0.22):
         """Backward-compatible wrapper returning `(route_xy or None, reason_str)`."""
         route, reason, _ = self.replan_with_audit(
             rover_xy, goal_xy, local_obstacles_enu,
             vctp=vctp, start_yaw=start_yaw, max_vctp_retries=max_vctp_retries,
+            goal_tol_m=goal_tol_m,
         )
         return route, reason
 
@@ -1205,11 +1226,13 @@ class RouteNavigationController:
                  dynamic_refinement_enabled=False, max_refinement_requests=2,
                  min_detour_saving_m=15.0, victim_ignore_xy=None, victim_ignore_radius_m=0.95,
                  vctp=None, per_refinement_wait_cap_s=70.0, total_refinement_budget_s=130.0,
-                 extra_victim_ignore_xy=None):
+                 extra_victim_ignore_xy=None, before_replan=None):
         self.onboard_map = onboard_map
         self.route_xy = np.asarray(initial_route_xy, dtype=float).copy()
         self.route_history = [self.route_xy.tolist()]
         self.goal_xy = np.asarray(goal_xy, dtype=float).copy()
+        self.original_goal_xy = self.goal_xy.copy()
+        self.before_replan = before_replan
         self.local_planner = local_planner or RuleLocalPlanner(goal_tolerance_m=goal_tolerance_m)
         self.vctp = vctp
         self.settle_time_s = float(settle_time_s)
@@ -1741,12 +1764,21 @@ class RouteNavigationController:
 
     def _attempt_replan(self, now, pose_xy, local_obstacles_enu, trigger_reason):
         self.last_replan_t = now
+        if self.before_replan is not None:
+            self.before_replan()
+            self.prev_cmd = (0.0, 0.0)
+            self.progress_anchor_xy = None
+        replan_goal_tol = min(0.22, max(0.10, float(self.goal_tolerance_m) - 0.04))
+        target_goal_xy = getattr(self, "original_goal_xy", self.goal_xy)
         new_route, replan_reason, meta = self.onboard_map.replan_with_audit(
-            pose_xy, self.goal_xy, local_obstacles_enu,
+            pose_xy, target_goal_xy, local_obstacles_enu,
             vctp=self.vctp, start_yaw=self._current_yaw,
+            goal_tol_m=replan_goal_tol,
         )
         if new_route is not None:
             self.route_xy = np.asarray(new_route, dtype=float)
+            if len(self.route_xy) > 0:
+                self.goal_xy = self.route_xy[-1].copy()
             self.route_version += 1
             self.route_history.append(self.route_xy.tolist())
             self.waypoint_idx = 0
@@ -1925,6 +1957,9 @@ class RouteNavigationController:
                         reason="UAV_REFINEMENT_REQUESTED", dist_to_goal_m=dist_to_goal,
                         active_refinement_id=self.active_refinement_id,
                     )
+            if self.before_replan is not None:
+                return 0.0, 0.0, dict(state=self.state, status=self.report.status, reason=detail)
+            dist_to_goal = float(np.linalg.norm(self.goal_xy - pose_xy))
 
         self.waypoint_idx, lookahead_xy = compute_lookahead(
             self.route_xy, pose_xy, self.waypoint_idx, self.lookahead_m)
@@ -1972,6 +2007,8 @@ class RouteNavigationController:
                     self.prev_cmd = (0.0, 0.0)
                     return 0.0, 0.0, dict(state=self.state, status=self.report.status,
                                           reason=detail, dist_to_goal_m=dist_to_goal)
+                if self.before_replan is not None:
+                    return 0.0, 0.0, dict(state=self.state, status=self.report.status, reason=detail)
             if self.blocked_s >= 3.0:
                 min_obs = info.get("min_obs_m", float("inf"))
                 map_clear = info.get("map_clearance_m", float("inf"))

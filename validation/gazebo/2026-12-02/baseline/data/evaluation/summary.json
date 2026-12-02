@@ -1,0 +1,178 @@
+{
+  "simulator": "gazebo_harmonic_ros2",
+  "mode": "rescue",
+  "status": "MISSION_PARTIAL",
+  "rover_status": "MISSION_PARTIAL",
+  "mission_success": false,
+  "target_deliveries": 3,
+  "aerial_candidates_total": 11,
+  "aerial_candidates_audit": [
+    {
+      "candidate_id": 1,
+      "nearest_truth_victim_id": 1,
+      "error_m": 0.0131,
+      "views": 9
+    },
+    {
+      "candidate_id": 2,
+      "nearest_truth_victim_id": 3,
+      "error_m": 0.3221,
+      "views": 4
+    },
+    {
+      "candidate_id": 3,
+      "nearest_truth_victim_id": 3,
+      "error_m": 17.8261,
+      "views": 2
+    },
+    {
+      "candidate_id": 4,
+      "nearest_truth_victim_id": 1,
+      "error_m": 23.7091,
+      "views": 2
+    },
+    {
+      "candidate_id": 5,
+      "nearest_truth_victim_id": 2,
+      "error_m": 30.0829,
+      "views": 2
+    },
+    {
+      "candidate_id": 6,
+      "nearest_truth_victim_id": 2,
+      "error_m": 18.036,
+      "views": 2
+    },
+    {
+      "candidate_id": 7,
+      "nearest_truth_victim_id": 1,
+      "error_m": 19.4123,
+      "views": 2
+    },
+    {
+      "candidate_id": 8,
+      "nearest_truth_victim_id": 3,
+      "error_m": 22.7955,
+      "views": 2
+    },
+    {
+      "candidate_id": 9,
+      "nearest_truth_victim_id": 2,
+      "error_m": 39.5313,
+      "views": 2
+    },
+    {
+      "candidate_id": 10,
+      "nearest_truth_victim_id": 1,
+      "error_m": 14.3213,
+      "views": 2
+    },
+    {
+      "candidate_id": 11,
+      "nearest_truth_victim_id": 2,
+      "error_m": 0.1091,
+      "views": 2
+    }
+  ],
+  "total_reports": 2,
+  "effective_reports": 2,
+  "false_reports": 0,
+  "valid_cross_view_reports": 2,
+  "delivered_people": 2,
+  "delivery_checks": [
+    {
+      "victim_id": 1,
+      "time_s": 429.9,
+      "distance_m": 1.6684,
+      "stationary_s": 2.4,
+      "valid": true
+    },
+    {
+      "victim_id": 11,
+      "time_s": 566.3,
+      "distance_m": 0.9518,
+      "stationary_s": 2.5,
+      "valid": true
+    }
+  ],
+  "deliveries": [
+    {
+      "track_id": 1,
+      "true_distance_m": 1.6684,
+      "valid": true,
+      "actual_drop_xy": [
+        0.3888,
+        -0.1546
+      ]
+    },
+    {
+      "track_id": 11,
+      "true_distance_m": 0.9518,
+      "valid": true,
+      "actual_drop_xy": [
+        -0.3877,
+        -1.1824
+      ]
+    }
+  ],
+  "localization_rmse_m": 0.1565,
+  "collisions": 0,
+  "chassis_contacts": 0,
+  "path_length_m": 106.937,
+  "max_abs_roll_deg": 11.85,
+  "max_abs_pitch_deg": 17.7,
+  "rover_legs": [
+    {
+      "victim_id": 1,
+      "status": "DELIVERED",
+      "confirm_token": "confirm_v1_429.9",
+      "planner": "astar_fallback",
+      "route_length_m": 73.034,
+      "cross_view": true,
+      "confirm_hits": 11,
+      "fused_xy_m": [
+        1.8465,
+        0.4937
+      ],
+      "settled_s": 2.3
+    },
+    {
+      "victim_id": 11,
+      "status": "DELIVERED",
+      "confirm_token": "confirm_v11_566.3",
+      "planner": "igha_vctp",
+      "route_length_m": 4.91,
+      "cross_view": true,
+      "confirm_hits": 18,
+      "fused_xy_m": [
+        -1.2701,
+        -1.2955
+      ],
+      "settled_s": 2.2
+    }
+  ],
+  "injected_obstacles": [],
+  "rover_pose_error_m": {
+    "median": 0.0244,
+    "p90": 0.0453,
+    "max": 0.1118
+  },
+  "planner": "igha_vctp",
+  "detector": "yolo",
+  "local_policy": "neural",
+  "total_rescue_duration_s": 909.9,
+  "safety_smoothness": {
+    "min_safety_margin_m": -0.0112,
+    "min_dynamic_margin_m": null,
+    "p05_safety_margin_m": 0.2217,
+    "mean_safety_margin_m": 0.9286,
+    "j_avoid_integral": 2140.818,
+    "rms_jerk_mps3": 1.5332,
+    "mean_abs_roll_deg": 4.1,
+    "mean_abs_pitch_deg": 5.13,
+    "mean_speed_mps": 0.1174
+  },
+  "min_safety_margin_m": -0.0112,
+  "j_avoid_integral": 2140.818,
+  "rms_jerk_mps3": 1.5332
+}

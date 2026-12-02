@@ -18,7 +18,7 @@ import numpy as np
 from PIL import Image
 from scipy.ndimage import maximum_filter, minimum_filter
 
-from survey_map import FREE, Grid, fill_fine_free_pinholes
+from survey_map import FREE, Grid, despike_fine_ground, fill_fine_free_pinholes
 
 
 # ResearchRover.proto four-wheel geometry (metres in body frame: +X forward, +Y left).
@@ -63,7 +63,8 @@ class FineTerrainSurface:
     """Sensor-derived fine elevation layer gated strictly by confirmed FREE cells."""
 
     def __init__(self, fine_grid: Grid, fine_z_m: np.ndarray, coarse_grid: Grid,
-                 coarse_states: np.ndarray, source: str = "uav_map_fine"):
+                 coarse_states: np.ndarray, source: str = "uav_map_fine",
+                 raw_fine_z_m: np.ndarray = None):
         self.fine_grid = fine_grid
         self.fine_z_m = np.asarray(fine_z_m, dtype=float)
         self.coarse_grid = coarse_grid
@@ -72,12 +73,17 @@ class FineTerrainSurface:
         # Pre-mask fine elevation strictly to confirmed FREE coarse cells for fast O(1) lookup.
         sub_r = max(1, self.fine_grid.shape[0] // self.coarse_grid.shape[0])
         sub_c = max(1, self.fine_grid.shape[1] // self.coarse_grid.shape[1])
+        has_raw = raw_fine_z_m is not None
+        raw_arr = np.asarray(raw_fine_z_m, dtype=float) if has_raw else None
         if (self.coarse_grid.shape[0] * sub_r == self.fine_grid.shape[0]
                 and self.coarse_grid.shape[1] * sub_c == self.fine_grid.shape[1]):
             free_mask = np.repeat(np.repeat(self.coarse_states == FREE, sub_r, axis=0), sub_c, axis=1)
             self._free_z = np.where(free_mask, self.fine_z_m, np.nan)
+            self._raw_free_z = np.where(free_mask, raw_arr, np.nan) if has_raw else self._free_z
         else:
             self._free_z = self.fine_z_m.copy()
+            self._raw_free_z = raw_arr.copy() if has_raw else self._free_z
+        self.has_raw_surface = bool(has_raw)
         self._ox = float(self.fine_grid.origin[0])
         self._oy = float(self.fine_grid.origin[1])
         self._inv_res = 1.0 / float(self.fine_grid.resolution)
@@ -114,9 +120,11 @@ class FineTerrainSurface:
                 fine_z = data["fine_ground_z_m"].astype(float)
                 subdiv = max(1, fine_z.shape[0] // states.shape[0])
                 fine_res = float(data["fine_resolution_m"]) if "fine_resolution_m" in data else res / subdiv
-                fine_z = fill_fine_free_pinholes(coarse_grid, fine_z, coarse_z, states, subdiv=subdiv).astype(float)
-                fine_grid = Grid(origin, fine_res, fine_z.shape)
-                return cls(fine_grid, fine_z, coarse_grid, states, source="uav_map_fine")
+                raw_fine_z = fill_fine_free_pinholes(coarse_grid, fine_z, coarse_z, states, subdiv=subdiv).astype(float)
+                clean_fine_z = despike_fine_ground(raw_fine_z).astype(float)
+                fine_grid = Grid(origin, fine_res, clean_fine_z.shape)
+                return cls(fine_grid, clean_fine_z, coarse_grid, states,
+                           source="uav_map_fine", raw_fine_z_m=raw_fine_z)
 
         # Fallback: load 0.125 m sensor-derived DSM from aerial_products if present,
         # strictly gated by confirmed FREE cells and within 0.45 m of coarse ground.
@@ -140,12 +148,13 @@ class FineTerrainSurface:
         return cls(coarse_grid, np.where(states == FREE, coarse_z, np.nan),
                    coarse_grid, states, source="coarse_ground_z")
 
-    def sample_z(self, xy):
+    def sample_z(self, xy, raw: bool = False):
         """Sample fine ground height at ENU (N, 2) points; non-FREE or missing -> NaN."""
         pts = np.atleast_2d(np.asarray(xy, dtype=float))
         n = len(pts)
         if n == 0:
             return np.empty(0, dtype=float)
+        src_z = self._raw_free_z if raw else self._free_z
 
         c_f = (pts[:, 0] - self._ox) * self._inv_res - 0.5
         r_f = (pts[:, 1] - self._oy) * self._inv_res - 0.5
@@ -158,10 +167,10 @@ class FineTerrainSurface:
         in_b = (r0 >= 0) & (r0 + 1 < self._rows) & (c0 >= 0) & (c0 + 1 < self._cols)
         if np.any(in_b):
             rr, cc2 = r0[in_b], c0[in_b]
-            z00 = self._free_z[rr, cc2]
-            z01 = self._free_z[rr, cc2 + 1]
-            z10 = self._free_z[rr + 1, cc2]
-            z11 = self._free_z[rr + 1, cc2 + 1]
+            z00 = src_z[rr, cc2]
+            z01 = src_z[rr, cc2 + 1]
+            z10 = src_z[rr + 1, cc2]
+            z11 = src_z[rr + 1, cc2 + 1]
             ok = np.isfinite(z00) & np.isfinite(z01) & np.isfinite(z10) & np.isfinite(z11)
             idx = np.flatnonzero(in_b)[ok]
             if idx.size:
@@ -177,7 +186,7 @@ class FineTerrainSurface:
             ins = (rn >= 0) & (rn < self._rows) & (cn >= 0) & (cn < self._cols)
             idx = np.flatnonzero(missing)[ins]
             if idx.size:
-                out[idx] = self._free_z[rn[ins], cn[ins]]
+                out[idx] = src_z[rn[ins], cn[ins]]
         return out
 
 
@@ -203,6 +212,9 @@ class VctpChecker:
         all_z = self.surface.sample_z(np.vstack((wheel_enu, belly_enu)))
         zw = all_z[:4]
         zb = all_z[4:]
+        if getattr(self.surface, "has_raw_surface", False):
+            zb_raw = self.surface.sample_z(belly_enu, raw=True)
+            zb = np.fmax(zb, zb_raw)
 
         if not np.isfinite(zw).all() or int(np.count_nonzero(~np.isfinite(zb))) > 1:
             return VctpResult("UNKNOWN", "INSUFFICIENT_GROUND_EVIDENCE",
@@ -351,6 +363,10 @@ class VctpChecker:
         z_all = self.surface.sample_z(pts).reshape(n, len(ALL_OFFSETS_BODY))
         zw = z_all[:, :4]
         zb = z_all[:, 4:]
+        if getattr(self.surface, "has_raw_surface", False):
+            b_pts = np.column_stack((px[:, 4:].ravel(), py[:, 4:].ravel()))
+            zb_raw = self.surface.sample_z(b_pts, raw=True).reshape(n, len(BELLY_OFFSETS_BODY))
+            zb = np.fmax(zb, zb_raw)
 
         is_unknown = (~np.isfinite(zw).all(axis=1)) | (np.count_nonzero(~np.isfinite(zb), axis=1) > 1)
         z_fl, z_fr, z_rl, z_rr = zw[:, 0], zw[:, 1], zw[:, 2], zw[:, 3]

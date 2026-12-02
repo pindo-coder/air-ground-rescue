@@ -1,0 +1,937 @@
+{
+  "start_s": 158,
+  "start_xyz_m": [
+    40,
+    28.5,
+    19
+  ],
+  "end_s": 247,
+  "stations": [
+    {
+      "xyz_m": [
+        10.850000000000001,
+        -0.5887280238017127,
+        17.0
+      ],
+      "yaw_rad": -1.799663132891532,
+      "pitch_rad": -0.6585159774297074,
+      "patch": 1,
+      "arrival_s": 164,
+      "capture_s": 165
+    },
+    {
+      "xyz_m": [
+        8.250000000000002,
+        -0.5887280238017123,
+        17.0
+      ],
+      "yaw_rad": -1.5707963267948968,
+      "pitch_rad": -0.6457718232379019,
+      "patch": 1,
+      "arrival_s": 166,
+      "capture_s": 167
+    },
+    {
+      "xyz_m": [
+        5.650000000000002,
+        -0.5887280238017119,
+        17.0
+      ],
+      "yaw_rad": -1.3419295206982615,
+      "pitch_rad": -0.6585159774297074,
+      "patch": 1,
+      "arrival_s": 168,
+      "capture_s": 169
+    },
+    {
+      "xyz_m": [
+        -1.6499999999999972,
+        -1.9297333828568655,
+        17.0
+      ],
+      "yaw_rad": -1.77877901861682,
+      "pitch_rad": -0.6562736517200474,
+      "patch": 3,
+      "arrival_s": 171,
+      "capture_s": 172
+    },
+    {
+      "xyz_m": [
+        -2.738735837805798,
+        -1.2500000000000016,
+        17.0
+      ],
+      "yaw_rad": 3.141592653589793,
+      "pitch_rad": -0.645771823237902,
+      "patch": 2,
+      "arrival_s": 173,
+      "capture_s": 174
+    },
+    {
+      "xyz_m": [
+        -4.249999999999997,
+        -1.929733382856865,
+        17.0
+      ],
+      "yaw_rad": -1.5707963267948968,
+      "pitch_rad": -0.6457718232379019,
+      "patch": 3,
+      "arrival_s": 175,
+      "capture_s": 176
+    },
+    {
+      "xyz_m": [
+        -2.7387358378057987,
+        -3.8500000000000014,
+        17.0
+      ],
+      "yaw_rad": 2.9284180986400314,
+      "pitch_rad": -0.6568102022380892,
+      "patch": 2,
+      "arrival_s": 177,
+      "capture_s": 178
+    },
+    {
+      "xyz_m": [
+        -6.849999999999998,
+        -1.9297333828568646,
+        17.0
+      ],
+      "yaw_rad": -1.3628136349729736,
+      "pitch_rad": -0.6562736517200474,
+      "patch": 3,
+      "arrival_s": 179,
+      "capture_s": 180
+    },
+    {
+      "xyz_m": [
+        -2.7387358378057978,
+        1.3499999999999985,
+        17.0
+      ],
+      "yaw_rad": -2.9284180986400314,
+      "pitch_rad": -0.6568102022380891,
+      "patch": 2,
+      "arrival_s": 181,
+      "capture_s": 182
+    },
+    {
+      "xyz_m": [
+        -2.9112719761982877,
+        -9.15,
+        17.0
+      ],
+      "yaw_rad": -0.22886680609663515,
+      "pitch_rad": -0.6585159774297074,
+      "patch": 1,
+      "arrival_s": 184,
+      "capture_s": 185
+    },
+    {
+      "xyz_m": [
+        -2.9112719761982877,
+        -11.75,
+        17.0
+      ],
+      "yaw_rad": 0.0,
+      "pitch_rad": -0.6457718232379019,
+      "patch": 1,
+      "arrival_s": 186,
+      "capture_s": 187
+    },
+    {
+      "xyz_m": [
+        -2.9112719761982877,
+        -14.35,
+        17.0
+      ],
+      "yaw_rad": 0.22886680609663515,
+      "pitch_rad": -0.6585159774297074,
+      "patch": 1,
+      "arrival_s": 188,
+      "capture_s": 189
+    },
+    {
+      "xyz_m": [
+        -12.15,
+        -13.261264162194202,
+        17.0
+      ],
+      "yaw_rad": 1.7839708817446582,
+      "pitch_rad": -0.6568102022380891,
+      "patch": 2,
+      "arrival_s": 191,
+      "capture_s": 192
+    },
+    {
+      "xyz_m": [
+        -14.75,
+        -13.261264162194202,
+        17.0
+      ],
+      "yaw_rad": 1.5707963267948966,
+      "pitch_rad": -0.645771823237902,
+      "patch": 2,
+      "arrival_s": 193,
+      "capture_s": 194
+    },
+    {
+      "xyz_m": [
+        -16.570266617143133,
+        -14.25,
+        17.0
+      ],
+      "yaw_rad": 0.0,
+      "pitch_rad": -0.6457718232379018,
+      "patch": 3,
+      "arrival_s": 195,
+      "capture_s": 196
+    },
+    {
+      "xyz_m": [
+        -17.35,
+        -13.261264162194202,
+        17.0
+      ],
+      "yaw_rad": 1.3576217718451349,
+      "pitch_rad": -0.6568102022380892,
+      "patch": 2,
+      "arrival_s": 197,
+      "capture_s": 198
+    },
+    {
+      "xyz_m": [
+        -16.570266617143133,
+        -11.65,
+        17.0
+      ],
+      "yaw_rad": -0.20798269182192314,
+      "pitch_rad": -0.6562736517200473,
+      "patch": 3,
+      "arrival_s": 199,
+      "capture_s": 200
+    },
+    {
+      "xyz_m": [
+        -16.570266617143133,
+        -16.85,
+        17.0
+      ],
+      "yaw_rad": 0.20798269182192328,
+      "pitch_rad": -0.6562736517200474,
+      "patch": 3,
+      "arrival_s": 201,
+      "capture_s": 202
+    },
+    {
+      "xyz_m": [
+        -6.850000000000001,
+        -26.570266617143133,
+        17.0
+      ],
+      "yaw_rad": 1.3628136349729734,
+      "pitch_rad": -0.6562736517200474,
+      "patch": 3,
+      "arrival_s": 204,
+      "capture_s": 205
+    },
+    {
+      "xyz_m": [
+        -4.250000000000001,
+        -26.570266617143133,
+        17.0
+      ],
+      "yaw_rad": 1.5707963267948966,
+      "pitch_rad": -0.6457718232379018,
+      "patch": 3,
+      "arrival_s": 206,
+      "capture_s": 207
+    },
+    {
+      "xyz_m": [
+        -1.6500000000000008,
+        -26.570266617143133,
+        17.0
+      ],
+      "yaw_rad": 1.7787790186168198,
+      "pitch_rad": -0.6562736517200473,
+      "patch": 3,
+      "arrival_s": 208,
+      "capture_s": 209
+    },
+    {
+      "xyz_m": [
+        5.65,
+        -22.911271976198286,
+        17.0
+      ],
+      "yaw_rad": 1.3419295206982615,
+      "pitch_rad": -0.6585159774297072,
+      "patch": 1,
+      "arrival_s": 211,
+      "capture_s": 212
+    },
+    {
+      "xyz_m": [
+        8.25,
+        -22.911271976198286,
+        17.0
+      ],
+      "yaw_rad": 1.5707963267948966,
+      "pitch_rad": -0.6457718232379018,
+      "patch": 1,
+      "arrival_s": 213,
+      "capture_s": 214
+    },
+    {
+      "xyz_m": [
+        10.85,
+        -22.911271976198286,
+        17.0
+      ],
+      "yaw_rad": 1.7996631328915318,
+      "pitch_rad": -0.6585159774297072,
+      "patch": 1,
+      "arrival_s": 215,
+      "capture_s": 216
+    },
+    {
+      "xyz_m": [
+        8.070266617143135,
+        -16.85,
+        17.0
+      ],
+      "yaw_rad": 2.93360996176787,
+      "pitch_rad": -0.6562736517200474,
+      "patch": 3,
+      "arrival_s": 217,
+      "capture_s": 218
+    },
+    {
+      "xyz_m": [
+        8.070266617143135,
+        -14.250000000000002,
+        17.0
+      ],
+      "yaw_rad": 3.141592653589793,
+      "pitch_rad": -0.6457718232379019,
+      "patch": 3,
+      "arrival_s": 219,
+      "capture_s": 220
+    },
+    {
+      "xyz_m": [
+        8.070266617143135,
+        -11.650000000000002,
+        17.0
+      ],
+      "yaw_rad": -2.9336099617678704,
+      "pitch_rad": -0.6562736517200474,
+      "patch": 3,
+      "arrival_s": 221,
+      "capture_s": 222
+    },
+    {
+      "xyz_m": [
+        19.411271976198286,
+        -11.750000000000002,
+        17.0
+      ],
+      "yaw_rad": 3.141592653589793,
+      "pitch_rad": -0.6457718232379018,
+      "patch": 1,
+      "arrival_s": 224,
+      "capture_s": 225
+    },
+    {
+      "xyz_m": [
+        19.411271976198286,
+        -9.150000000000002,
+        17.0
+      ],
+      "yaw_rad": -2.9127258474931583,
+      "pitch_rad": -0.6585159774297072,
+      "patch": 1,
+      "arrival_s": 226,
+      "capture_s": 227
+    },
+    {
+      "xyz_m": [
+        19.411271976198286,
+        -14.350000000000001,
+        17.0
+      ],
+      "yaw_rad": 2.912725847493158,
+      "pitch_rad": -0.6585159774297074,
+      "patch": 1,
+      "arrival_s": 228,
+      "capture_s": 229
+    },
+    {
+      "xyz_m": [
+        -12.149999999999999,
+        10.761264162194202,
+        17.0
+      ],
+      "yaw_rad": -1.7839708817446585,
+      "pitch_rad": -0.6568102022380892,
+      "patch": 2,
+      "arrival_s": 235,
+      "capture_s": 236
+    },
+    {
+      "xyz_m": [
+        -14.749999999999998,
+        10.761264162194202,
+        17.0
+      ],
+      "yaw_rad": -1.5707963267948968,
+      "pitch_rad": -0.645771823237902,
+      "patch": 2,
+      "arrival_s": 237,
+      "capture_s": 238
+    },
+    {
+      "xyz_m": [
+        -17.349999999999998,
+        10.761264162194202,
+        17.0
+      ],
+      "yaw_rad": -1.357621771845135,
+      "pitch_rad": -0.6568102022380891,
+      "patch": 2,
+      "arrival_s": 239,
+      "capture_s": 240
+    },
+    {
+      "xyz_m": [
+        -26.761264162194202,
+        1.35,
+        17.0
+      ],
+      "yaw_rad": -0.2131745549497617,
+      "pitch_rad": -0.6568102022380891,
+      "patch": 2,
+      "arrival_s": 242,
+      "capture_s": 243
+    },
+    {
+      "xyz_m": [
+        -26.761264162194202,
+        -1.25,
+        17.0
+      ],
+      "yaw_rad": 0.0,
+      "pitch_rad": -0.645771823237902,
+      "patch": 2,
+      "arrival_s": 244,
+      "capture_s": 245
+    },
+    {
+      "xyz_m": [
+        -26.761264162194202,
+        -3.85,
+        17.0
+      ],
+      "yaw_rad": 0.2131745549497617,
+      "pitch_rad": -0.6568102022380891,
+      "patch": 2,
+      "arrival_s": 246,
+      "capture_s": 247
+    }
+  ],
+  "patches": [
+    {
+      "xy_m": [
+        8.25,
+        -11.75
+      ],
+      "elevation_m": 2.1884918212890625,
+      "route_value_gain": 392.217,
+      "target_goals": [
+        "valley",
+        "victim_10",
+        "victim_12",
+        "victim_13",
+        "victim_15",
+        "victim_16",
+        "victim_20",
+        "victim_21",
+        "victim_24",
+        "victim_26",
+        "victim_4"
+      ]
+    },
+    {
+      "xy_m": [
+        -14.75,
+        -1.25
+      ],
+      "elevation_m": 1.0605140924453735,
+      "route_value_gain": 233.41,
+      "target_goals": [
+        "north",
+        "victim_1",
+        "victim_11",
+        "victim_22",
+        "victim_25",
+        "victim_28",
+        "victim_31"
+      ]
+    },
+    {
+      "xy_m": [
+        -4.25,
+        -14.25
+      ],
+      "elevation_m": 0.6504539847373962,
+      "route_value_gain": 177.232,
+      "target_goals": [
+        "valley",
+        "victim_10",
+        "victim_12",
+        "victim_13",
+        "victim_15",
+        "victim_16",
+        "victim_20",
+        "victim_21",
+        "victim_24",
+        "victim_26",
+        "victim_4"
+      ]
+    }
+  ],
+  "radius_m": 3.5,
+  "strategy": "route_value",
+  "dual_routes": [
+    {
+      "id": "valley",
+      "label": "绕过冲沟至东侧接近点",
+      "conservative_status": "PLANNED",
+      "conservative_length_m": 39.899494936611674,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 37.48528137423857,
+      "changes_reachability": false,
+      "potential_saving_m": 2.4142135623731065,
+      "unconfirmed_clearance_waypoints": 23,
+      "corridor_unknown_cell_count": 51,
+      "segments": 3
+    },
+    {
+      "id": "north",
+      "label": "绕坡至北侧观察点",
+      "conservative_status": "PLANNED",
+      "conservative_length_m": 47.298989873223334,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 43.71320343559642,
+      "changes_reachability": false,
+      "potential_saving_m": 3.585786437626915,
+      "unconfirmed_clearance_waypoints": 39,
+      "corridor_unknown_cell_count": 96,
+      "segments": 4
+    },
+    {
+      "id": "forest",
+      "label": "林下待核实点",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "NO_ROUTE",
+      "optimistic_length_m": null,
+      "changes_reachability": false,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 0,
+      "corridor_unknown_cell_count": 0,
+      "segments": 0
+    },
+    {
+      "id": "victim_1",
+      "label": "victim_1",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 45.97056274847714,
+      "changes_reachability": true,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 43,
+      "corridor_unknown_cell_count": 105,
+      "segments": 3
+    },
+    {
+      "id": "victim_2",
+      "label": "victim_2",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "NO_ROUTE",
+      "optimistic_length_m": null,
+      "changes_reachability": false,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 0,
+      "corridor_unknown_cell_count": 0,
+      "segments": 0
+    },
+    {
+      "id": "victim_3",
+      "label": "victim_3",
+      "conservative_status": "PLANNED",
+      "conservative_length_m": 2.7071067811865475,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 2.7071067811865475,
+      "changes_reachability": false,
+      "potential_saving_m": 0.0,
+      "unconfirmed_clearance_waypoints": 0,
+      "corridor_unknown_cell_count": 0,
+      "segments": 0
+    },
+    {
+      "id": "victim_4",
+      "label": "victim_4",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 53.33452377915607,
+      "changes_reachability": true,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 27,
+      "corridor_unknown_cell_count": 63,
+      "segments": 4
+    },
+    {
+      "id": "victim_5",
+      "label": "victim_5",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 38.81370849898475,
+      "changes_reachability": true,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 11,
+      "corridor_unknown_cell_count": 23,
+      "segments": 2
+    },
+    {
+      "id": "victim_6",
+      "label": "victim_6",
+      "conservative_status": "PLANNED",
+      "conservative_length_m": 21.363961030678922,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 20.82842712474619,
+      "changes_reachability": false,
+      "potential_saving_m": 0.5355339059327306,
+      "unconfirmed_clearance_waypoints": 10,
+      "corridor_unknown_cell_count": 22,
+      "segments": 1
+    },
+    {
+      "id": "victim_7",
+      "label": "victim_7",
+      "conservative_status": "PLANNED",
+      "conservative_length_m": 44.14213562373095,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 42.899494936611674,
+      "changes_reachability": false,
+      "potential_saving_m": 1.2426406871192768,
+      "unconfirmed_clearance_waypoints": 24,
+      "corridor_unknown_cell_count": 52,
+      "segments": 3
+    },
+    {
+      "id": "victim_8",
+      "label": "victim_8",
+      "conservative_status": "PLANNED",
+      "conservative_length_m": 5.742640687119286,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 5.742640687119286,
+      "changes_reachability": false,
+      "potential_saving_m": 0.0,
+      "unconfirmed_clearance_waypoints": 0,
+      "corridor_unknown_cell_count": 0,
+      "segments": 0
+    },
+    {
+      "id": "victim_9",
+      "label": "victim_9",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 50.49137802864845,
+      "changes_reachability": true,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 19,
+      "corridor_unknown_cell_count": 41,
+      "segments": 3
+    },
+    {
+      "id": "victim_10",
+      "label": "victim_10",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 55.59188309203679,
+      "changes_reachability": true,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 47,
+      "corridor_unknown_cell_count": 80,
+      "segments": 7
+    },
+    {
+      "id": "victim_11",
+      "label": "victim_11",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 50.298989873223334,
+      "changes_reachability": true,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 43,
+      "corridor_unknown_cell_count": 105,
+      "segments": 3
+    },
+    {
+      "id": "victim_12",
+      "label": "victim_12",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 60.713203435596434,
+      "changes_reachability": true,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 37,
+      "corridor_unknown_cell_count": 82,
+      "segments": 5
+    },
+    {
+      "id": "victim_13",
+      "label": "victim_13",
+      "conservative_status": "PLANNED",
+      "conservative_length_m": 44.72792206135786,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 41.435028842544405,
+      "changes_reachability": false,
+      "potential_saving_m": 3.292893218813454,
+      "unconfirmed_clearance_waypoints": 26,
+      "corridor_unknown_cell_count": 60,
+      "segments": 3
+    },
+    {
+      "id": "victim_14",
+      "label": "victim_14",
+      "conservative_status": "PLANNED",
+      "conservative_length_m": 44.79898987322333,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 43.970562748477136,
+      "changes_reachability": false,
+      "potential_saving_m": 0.8284271247461916,
+      "unconfirmed_clearance_waypoints": 10,
+      "corridor_unknown_cell_count": 22,
+      "segments": 1
+    },
+    {
+      "id": "victim_15",
+      "label": "victim_15",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 60.47056274847715,
+      "changes_reachability": true,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 24,
+      "corridor_unknown_cell_count": 51,
+      "segments": 3
+    },
+    {
+      "id": "victim_16",
+      "label": "victim_16",
+      "conservative_status": "PLANNED",
+      "conservative_length_m": 53.55634918610406,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 50.2634559672906,
+      "changes_reachability": false,
+      "potential_saving_m": 3.292893218813461,
+      "unconfirmed_clearance_waypoints": 41,
+      "corridor_unknown_cell_count": 75,
+      "segments": 6
+    },
+    {
+      "id": "victim_17",
+      "label": "victim_17",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 58.95584412271571,
+      "changes_reachability": true,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 4,
+      "corridor_unknown_cell_count": 2,
+      "segments": 2
+    },
+    {
+      "id": "victim_18",
+      "label": "victim_18",
+      "conservative_status": "PLANNED",
+      "conservative_length_m": 44.17766952966368,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 43.642135623730944,
+      "changes_reachability": false,
+      "potential_saving_m": 0.5355339059327378,
+      "unconfirmed_clearance_waypoints": 10,
+      "corridor_unknown_cell_count": 22,
+      "segments": 1
+    },
+    {
+      "id": "victim_20",
+      "label": "victim_20",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 59.213203435596434,
+      "changes_reachability": true,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 36,
+      "corridor_unknown_cell_count": 81,
+      "segments": 4
+    },
+    {
+      "id": "victim_21",
+      "label": "victim_21",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 37.89949493661166,
+      "changes_reachability": true,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 26,
+      "corridor_unknown_cell_count": 60,
+      "segments": 3
+    },
+    {
+      "id": "victim_22",
+      "label": "victim_22",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 18.27817459305202,
+      "changes_reachability": true,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 14,
+      "corridor_unknown_cell_count": 34,
+      "segments": 1
+    },
+    {
+      "id": "victim_23",
+      "label": "victim_23",
+      "conservative_status": "PLANNED",
+      "conservative_length_m": 4.621320343559643,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 4.621320343559643,
+      "changes_reachability": false,
+      "potential_saving_m": 0.0,
+      "unconfirmed_clearance_waypoints": 0,
+      "corridor_unknown_cell_count": 0,
+      "segments": 0
+    },
+    {
+      "id": "victim_24",
+      "label": "victim_24",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 51.14213562373095,
+      "changes_reachability": true,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 28,
+      "corridor_unknown_cell_count": 55,
+      "segments": 4
+    },
+    {
+      "id": "victim_25",
+      "label": "victim_25",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 42.00609665440987,
+      "changes_reachability": true,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 38,
+      "corridor_unknown_cell_count": 95,
+      "segments": 3
+    },
+    {
+      "id": "victim_26",
+      "label": "victim_26",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 48.349242404917504,
+      "changes_reachability": true,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 36,
+      "corridor_unknown_cell_count": 74,
+      "segments": 5
+    },
+    {
+      "id": "victim_27",
+      "label": "victim_27",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 39.48528137423857,
+      "changes_reachability": true,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 11,
+      "corridor_unknown_cell_count": 24,
+      "segments": 2
+    },
+    {
+      "id": "victim_28",
+      "label": "victim_28",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 32.4350288425444,
+      "changes_reachability": true,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 31,
+      "corridor_unknown_cell_count": 77,
+      "segments": 2
+    },
+    {
+      "id": "victim_29",
+      "label": "victim_29",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 19.692388155425114,
+      "changes_reachability": true,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 21,
+      "corridor_unknown_cell_count": 34,
+      "segments": 3
+    },
+    {
+      "id": "victim_30",
+      "label": "victim_30",
+      "conservative_status": "NO_ROUTE",
+      "conservative_length_m": null,
+      "optimistic_status": "NO_ROUTE",
+      "optimistic_length_m": null,
+      "changes_reachability": false,
+      "potential_saving_m": null,
+      "unconfirmed_clearance_waypoints": 0,
+      "corridor_unknown_cell_count": 0,
+      "segments": 0
+    },
+    {
+      "id": "victim_31",
+      "label": "victim_31",
+      "conservative_status": "PLANNED",
+      "conservative_length_m": 51.87005768508881,
+      "optimistic_status": "PLANNED",
+      "optimistic_length_m": 49.16295090390226,
+      "changes_reachability": false,
+      "potential_saving_m": 2.7071067811865532,
+      "unconfirmed_clearance_waypoints": 34,
+      "corridor_unknown_cell_count": 93,
+      "segments": 2
+    }
+  ]
+}

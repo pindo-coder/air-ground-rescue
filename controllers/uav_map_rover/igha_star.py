@@ -118,7 +118,7 @@ PRIMITIVES = (
 
 def plan_igha_star(coarse_grid, states, vctp: VctpChecker, start_xy, goal_xy,
                    rover_radius_m, start_yaw=0.0, goal_yaw=None,
-                   goal_tol_m=0.45, max_expansions=8000, heuristic_weight=1.55,
+                   goal_tol_m=0.45, max_expansions=35000, heuristic_weight=1.55,
                    fine_usable_mask=None, fine_grid=None, allow_reverse=True,
                    allow_start_recovery=True, extra_fine_blocked=None):
     """Plan a VCTP-verified heading-aware route with skid-steer motion primitives."""
@@ -222,6 +222,8 @@ def plan_igha_star(coarse_grid, states, vctp: VctpChecker, start_xy, goal_xy,
     recovered_start_xy = raw_start_xy.copy()
     actual_start_yaw = raw_start_yaw
     had_corridor = False
+    budget_exhausted = False
+    remaining_open = 0
 
     for sx_try, sy_try, sbin_try, syaw_try, is_rec, rec_mode in start_candidates[:max_start_tries]:
         cand_xy = np.array([sx_try, sy_try], dtype=float)
@@ -364,20 +366,36 @@ def plan_igha_star(coarse_grid, states, vctp: VctpChecker, start_xy, goal_xy,
                 motions[nkey] = kind
                 heapq.heappush(queue, (ng + heuristic(nx, ny, nyaw), ng, nkey))
 
+        if goal_key is None and bool(queue) and stats["expanded_nodes"] >= max_expansions:
+            budget_exhausted = True
+            remaining_open = len(queue)
         if goal_key is not None or expansions_this_try > 32:
             break
+
+    stats["max_expansions"] = int(max_expansions)
+    stats["budget_exhausted"] = bool(budget_exhausted)
 
     if not had_corridor:
         return dict(
             status="NO_ROUTE",
             reason="NO_CONFIRMED_CORRIDOR_TO_GOAL",
+            budget_exhausted=False,
             stats=stats,
         )
 
     if goal_key is None:
-        reason = ("VCTP_BLOCKED_OR_UNKNOWN_CORRIDOR: IGHA* found no VCTP-verified "
-                  f"route (fail={stats['vctp_rejected_fail']}, unknown={stats['vctp_rejected_unknown']})")
-        return dict(status="NO_ROUTE", reason=reason, stats=stats)
+        if budget_exhausted:
+            reason = (
+                f"IGHA_EXPANSION_BUDGET_EXHAUSTED: reached max_expansions={max_expansions} "
+                f"with open_queue={remaining_open} "
+                f"(fail={stats['vctp_rejected_fail']}, unknown={stats['vctp_rejected_unknown']})"
+            )
+        else:
+            reason = (
+                "VCTP_BLOCKED_OR_UNKNOWN_CORRIDOR: IGHA* found no VCTP-verified "
+                f"route (fail={stats['vctp_rejected_fail']}, unknown={stats['vctp_rejected_unknown']})"
+            )
+        return dict(status="NO_ROUTE", reason=reason, budget_exhausted=bool(budget_exhausted), stats=stats)
 
     # Reconstruct pose-annotated path.
     chain = []

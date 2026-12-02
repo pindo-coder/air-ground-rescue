@@ -1,0 +1,55 @@
+{
+  "simulator": "gazebo_harmonic_ros2",
+  "mode": "rescue",
+  "status": "STOPPED_SAFE",
+  "rover_status": "STOPPED_SAFE",
+  "mission_success": false,
+  "target_deliveries": 1,
+  "aerial_candidates_total": 1,
+  "aerial_candidates_audit": [
+    {
+      "candidate_id": 2,
+      "nearest_truth_victim_id": 3,
+      "error_m": 0.3221,
+      "views": 4
+    }
+  ],
+  "total_reports": 1,
+  "effective_reports": 0,
+  "false_reports": 1,
+  "valid_cross_view_reports": 0,
+  "delivered_people": 0,
+  "delivery_checks": [],
+  "deliveries": [],
+  "localization_rmse_m": null,
+  "collisions": 0,
+  "chassis_contacts": 0,
+  "path_length_m": 2.496,
+  "max_abs_roll_deg": 6.54,
+  "max_abs_pitch_deg": 6.53,
+  "rover_legs": [],
+  "injected_obstacles": [],
+  "rover_pose_error_m": {
+    "median": 0.0197,
+    "p90": 0.0412,
+    "max": 0.0645
+  },
+  "planner": "igha_vctp",
+  "detector": "yolo",
+  "local_policy": "neural",
+  "total_rescue_duration_s": 48.0,
+  "safety_smoothness": {
+    "min_safety_margin_m": -0.0323,
+    "min_dynamic_margin_m": null,
+    "p05_safety_margin_m": 0.0042,
+    "mean_safety_margin_m": 0.0906,
+    "j_avoid_integral": 107.453,
+    "rms_jerk_mps3": 1.4734,
+    "mean_abs_roll_deg": 2.95,
+    "mean_abs_pitch_deg": 4.09,
+    "mean_speed_mps": 0.0502
+  },
+  "min_safety_margin_m": -0.0323,
+  "j_avoid_integral": 107.453,
+  "rms_jerk_mps3": 1.4734
+}

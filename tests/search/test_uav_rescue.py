@@ -498,6 +498,139 @@ class TestUavRescue(unittest.TestCase):
         self.assertIsNotNone(chosen_first)
         self.assertEqual(chosen_first["victim_candidate"]["id"], 2)
 
+    def test_unified_terminal_pose_and_strict_multiview_tiering_and_frame_dedup(self):
+        from aerial_victims import AerialVictimTracker
+        from rescue_mission import confirm_victim_onboard, plan_next_victim
+
+        # 1. Per-frame deduplication in AerialVictimTracker: two boxes in frame 5 count as 1 view.
+        tracker = AerialVictimTracker(association_radius_m=1.6, min_score=0.35)
+        det = dict(mean_enu=[1.0, 2.0], covariance_enu=[[0.1, 0.0], [0.0, 0.1]], score=0.65, depth=15.0)
+        tracker.ingest_candidates([det, dict(det, score=0.72)], frame_index=5, timestamp_s=5.0, observer_xy=[0.0, 0.0], evidence_path="f5.jpg")
+        self.assertEqual(len(tracker.export(min_views=2)), 0)
+        tracker.ingest_candidates([det], frame_index=6, timestamp_s=6.0, observer_xy=[3.0, 0.0], evidence_path="f6.jpg")
+        exported = tracker.export(min_views=2)
+        self.assertEqual(len(exported), 1)
+        self.assertEqual(exported[0]["views"], 2)
+
+        # 2. Unified audited terminal pose: route_xy_m[-1] == approach_xy_m (0.000 m mismatch < 0.28 m).
+        grid = Grid(origin=np.array([0.0, 0.0]), resolution=0.5, shape=(24, 24))
+        states = np.full(grid.shape, FREE, dtype=np.int8)
+        cost = np.ones(grid.shape, dtype=float)
+        fine_grid = Grid(origin=grid.origin, resolution=0.125, shape=(grid.shape[0] * 4, grid.shape[1] * 4))
+        vctp = VctpChecker(FineTerrainSurface(fine_grid, np.zeros(fine_grid.shape), grid, states))
+
+        plan = select_victim_approach_point(
+            grid, states, cost, start_xy=(2.0, 6.0), victim_xy=(5.2, 6.0),
+            rover_radius_m=0.40, vctp=vctp, planner_mode="igha_vctp", start_yaw=0.0,
+        )
+        self.assertEqual(plan["status"], "PLANNED")
+        end_dist = math.dist(plan["route_xy_m"][-1], plan["approach_xy_m"])
+        self.assertLessEqual(end_dist, 1e-6)
+
+        # 3. Strict Tier-0 (views >= 3) beats closer high-score 2-hit false positives (#3/#4),
+        #    while 2-hit real target (#11) is preserved in Tier-1 once Tier-0 is done.
+        cands = [
+            dict(id=1, mean_enu_m=[9.0, 6.0], covariance_enu=[[0.2, 0.0], [0.0, 0.2]], views=9, max_score=0.74),
+            dict(id=3, mean_enu_m=[3.8, 6.0], covariance_enu=[[0.2, 0.0], [0.0, 0.2]], views=2, max_score=0.66),
+            dict(id=11, mean_enu_m=[8.2, 7.5], covariance_enu=[[0.2, 0.0], [0.0, 0.2]], views=2, max_score=0.54),
+        ]
+        chosen, _ = plan_next_victim(
+            grid, states, cost, rover_xy=(2.0, 6.0), rover_yaw=0.0,
+            remaining_victims=cands, rover_radius_m=0.40, vctp=vctp, planner_mode="igha_vctp",
+        )
+        self.assertEqual(chosen["victim_candidate"]["id"], 1)
+        # Once Tier-0 (#1) is complete and rover is near (8.0, 6.0), 2-hit #11 is dispatched ahead of far #3.
+        chosen_t1, _ = plan_next_victim(
+            grid, states, cost, rover_xy=(8.0, 6.0), rover_yaw=0.0,
+            remaining_victims=[cands[1], cands[2]], rover_radius_m=0.40, vctp=vctp, planner_mode="igha_vctp",
+        )
+        self.assertEqual(chosen_t1["victim_candidate"]["id"], 11)
+
+        # 4. Codex #3 geometric counterexample: target 156.1 deg behind chassis with bogus forward detection.
+        class _DummyDet:
+            def __init__(self, dets):
+                self._dets = dets
+            def localize(self, bgr, depth, pose_2d, pose_cov, rp):
+                return self._dets
+
+        bogus_fwd = [dict(
+            mean=np.array([1.0 + 0.812, 1.0]), cov=np.diag([0.04, 0.04]),
+            score=0.3849, depth=0.812, bbox=[100, 100, 140, 140],
+        )]
+        # Target 156.1 deg behind rover heading (yaw=0 -> target at (-0.299, +0.132) relative to rover).
+        res_behind = confirm_victim_onboard(
+            _DummyDet(bogus_fwd), np.zeros((4, 4, 3), dtype=np.uint8), np.ones((4, 4), dtype=np.float32),
+            pose_xy=[1.0, 1.0], yaw=0.0, roll=0.0, pitch=0.0, score_min=0.35,
+            victim_mean_enu=[1.0 - 0.299, 1.0 + 0.132], victim_cov_enu=[[0.2, 0.0], [0.0, 0.2]],
+            camera_fov_rad=math.pi / 2.0,
+        )
+        self.assertFalse(res_behind["confirmed"])
+        self.assertEqual(res_behind["reject_reason"], "TARGET_OUT_OF_CAMERA_FOV")
+
+        # RGB-D timestamp skew must reject.
+        res_skew = confirm_victim_onboard(
+            _DummyDet(bogus_fwd), np.zeros((4, 4, 3), dtype=np.uint8), np.ones((4, 4), dtype=np.float32),
+            pose_xy=[1.0, 1.0], yaw=0.0, roll=0.0, pitch=0.0, score_min=0.35,
+            victim_mean_enu=[2.2, 1.0], victim_cov_enu=[[0.2, 0.0], [0.0, 0.2]],
+            rgb_depth_skew_s=0.40,
+        )
+        self.assertFalse(res_skew["confirmed"])
+        self.assertEqual(res_skew["reject_reason"], "RGBD_TIMESTAMP_SKEW")
+
+        # Bearing mismatch inside FOV (target at +30 deg, det at -25 deg -> 55 deg mismatch) must reject.
+        det_right = [dict(
+            mean=np.array([1.0 + 1.2 * math.cos(-0.44), 1.0 + 1.2 * math.sin(-0.44)]),
+            cov=np.diag([0.04, 0.04]), score=0.75, depth=1.2, bbox=[100, 100, 140, 140],
+        )]
+        res_mis = confirm_victim_onboard(
+            _DummyDet(det_right), np.zeros((4, 4, 3), dtype=np.uint8), np.ones((4, 4), dtype=np.float32),
+            pose_xy=[1.0, 1.0], yaw=0.0, roll=0.0, pitch=0.0, score_min=0.35,
+            victim_mean_enu=[1.0 + 1.2 * math.cos(0.52), 1.0 + 1.2 * math.sin(0.52)],
+            victim_cov_enu=[[0.2, 0.0], [0.0, 0.2]],
+        )
+        self.assertFalse(res_mis["confirmed"])
+        self.assertEqual(res_mis["reject_reason"], "BEARING_OR_DEPTH_MISMATCH")
+
+        # 5. Codex P2 #4: multi-box frame where closer box fails bearing check but 2nd box passes all checks.
+        target_multi = np.array([2.2, 1.0])
+        bad_closer = dict(
+            mean=np.array([1.75, 1.60]),  # dist to target=0.75m, bearing=+0.67 rad (>0.45 rad)
+            cov=np.diag([0.04, 0.04]), score=0.78, depth=0.96, bbox=[50, 50, 90, 90],
+        )
+        good_second = dict(
+            mean=np.array([2.95, 1.05]),  # dist to target=0.752m (slightly farther), bearing=+0.025 rad, range_err=0.75m
+            cov=np.diag([0.04, 0.04]), score=0.72, depth=1.95, bbox=[120, 90, 160, 140],
+        )
+        res_multi = confirm_victim_onboard(
+            _DummyDet([bad_closer, good_second]),
+            np.zeros((4, 4, 3), dtype=np.uint8), np.ones((4, 4), dtype=np.float32),
+            pose_xy=[1.0, 1.0], yaw=0.0, roll=0.0, pitch=0.0, score_min=0.35,
+            victim_mean_enu=target_multi, victim_cov_enu=[[0.2, 0.0], [0.0, 0.2]],
+        )
+        self.assertTrue(res_multi["confirmed"])
+        self.assertAlmostEqual(res_multi["rover_mean_enu_m"][0], 2.95, places=3)
+
+        # 6. Codex P1 #1: Onboard Tier-2 IGHA* replan must land strictly inside tracker goal_tol_m (<= 0.22 m < 0.28 m).
+        from route_tracker import OnboardObstacleMap
+        r_grid = Grid(origin=np.array([0.0, 0.0]), resolution=0.5, shape=(24, 24))
+        r_states = np.full(r_grid.shape, FREE, dtype=np.int8)
+        r_fine = Grid(origin=r_grid.origin, resolution=0.125, shape=(r_grid.shape[0] * 4, r_grid.shape[1] * 4))
+        r_fz = np.zeros(r_fine.shape, dtype=float)
+        # Put a VCTP rock right across the direct A* corridor so replan_with_audit invokes Tier-2 IGHA*.
+        rr_f, cc_f = np.indices(r_fine.shape)
+        fx_f = r_fine.origin[0] + (cc_f + 0.5) * r_fine.resolution
+        fy_f = r_fine.origin[1] + (rr_f + 0.5) * r_fine.resolution
+        r_fz[np.hypot(fx_f - 5.0, fy_f - 6.0) <= 0.35] = 0.22
+        r_vctp = VctpChecker(FineTerrainSurface(r_fine, r_fz, r_grid, r_states))
+        omap = OnboardObstacleMap(r_grid, r_states, np.zeros(r_grid.shape), np.ones(r_grid.shape), rover_radius_m=0.40)
+        replan_goal = np.array([8.10, 6.00])
+        route_rep, detail_rep, meta_rep = omap.replan_with_audit(
+            np.array([2.0, 6.0]), replan_goal, vctp=r_vctp, start_yaw=0.0, max_vctp_retries=1, goal_tol_m=0.22,
+        )
+        self.assertIsNotNone(route_rep)
+        self.assertLessEqual(float(np.linalg.norm(route_rep[-1] - replan_goal)), 0.22 + 1e-6)
+        self.assertLess(float(np.linalg.norm(route_rep[-1] - replan_goal)), 0.28)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,80 @@
+[
+  {
+    "time_s": 37.3,
+    "type": "CONFIRM_REAPPROACH_ALTERNATE_VIEW",
+    "victim_id": 2,
+    "prev_approach_xy_m": [
+      -1.0625,
+      -6.0625
+    ],
+    "new_approach_xy_m": [
+      -1.0625,
+      -5.6875
+    ],
+    "reason": "DELIVERY_DISTANCE_EXCEEDED",
+    "rover_xy_m": [
+      -1.0425,
+      -5.9847
+    ]
+  },
+  {
+    "type": "CONFIRM_REAPPROACH_UNAVAILABLE",
+    "victim_id": 2,
+    "time_s": 48.4,
+    "reason": "Start has no confirmed space for the rover footprint.",
+    "rover_xy_m": [
+      -1.2321,
+      -5.9779
+    ]
+  },
+  {
+    "time_s": 48.4,
+    "type": "report",
+    "victim_id": 2,
+    "confirm_token": "confirm_v2_48.4",
+    "onboard_confirmed": true,
+    "xy_enu_m": [
+      -3.4208,
+      -5.1101
+    ],
+    "cross_view": true,
+    "aerial_score": 0.5472,
+    "rover_score": 0.7401,
+    "confirm_hits": 18,
+    "target_bearing_deg": 6.0,
+    "det_bearing_deg": 3.6,
+    "rover_pose_xy_m": [
+      -1.2321,
+      -5.9779
+    ],
+    "settled_s": 2.2,
+    "delivery_margin": {
+      "within_margin": false,
+      "within_hard_limit": false,
+      "d_aerial_m": 1.6549,
+      "d_fused_m": 2.3545,
+      "d_conservative_m": 2.3545,
+      "sigma_total_m": 0.2198,
+      "safe_standoff_ceiling_m": 1.5,
+      "hard_limit_m": 1.7,
+      "shortfall_m": 0.8545
+    }
+  },
+  {
+    "time_s": 48.4,
+    "type": "DELIVERY_WITHHELD",
+    "victim_id": 2,
+    "reason": "DELIVERY_DISTANCE_EXCEEDED",
+    "delivery_margin": {
+      "within_margin": false,
+      "within_hard_limit": false,
+      "d_aerial_m": 1.6549,
+      "d_fused_m": 2.3545,
+      "d_conservative_m": 2.3545,
+      "sigma_total_m": 0.2198,
+      "safe_standoff_ceiling_m": 1.5,
+      "hard_limit_m": 1.7,
+      "shortfall_m": 0.8545
+    }
+  }
+]

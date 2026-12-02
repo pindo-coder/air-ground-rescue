@@ -1,0 +1,163 @@
+{
+  "mode": "rescue",
+  "planner": "igha_vctp",
+  "active_victim_id": 10,
+  "goal_xy_m": [
+    15.6513,
+    8.147
+  ],
+  "victim_xy_m": [
+    14.4439,
+    7.4901
+  ],
+  "route_xy_m": [
+    [
+      14.6186,
+      9.0289
+    ],
+    [
+      14.9986,
+      8.6488
+    ],
+    [
+      15.4533,
+      8.345
+    ],
+    [
+      15.6513,
+      8.147
+    ]
+  ],
+  "route_length_m": 1.3643376241606746,
+  "all_plans": [
+    {
+      "status": "PLANNED",
+      "planner": "igha_vctp",
+      "victim_xy_m": [
+        14.4439,
+        7.4901
+      ],
+      "approach_xy_m": [
+        15.6513,
+        8.147
+      ],
+      "approach_yaw_rad": -2.6433,
+      "standoff_m": 1.375,
+      "sunken_target": false,
+      "route_xyyaw_m": [
+        [
+          14.6186,
+          9.0289,
+          -1.9496
+        ],
+        [
+          14.6186,
+          9.0289,
+          -1.1781
+        ],
+        [
+          14.9986,
+          8.6488,
+          -0.3927
+        ],
+        [
+          15.4533,
+          8.345,
+          -0.7854
+        ],
+        [
+          15.6513,
+          8.147,
+          -0.7854
+        ]
+      ],
+      "route_length_m": 1.3643376241606746,
+      "astar_length_m": 2.089347080264858,
+      "vctp_audit": {
+        "surface_source": "uav_map_fine",
+        "fine_resolution_m": 0.125,
+        "checked_poses": 5,
+        "pass_count": 5,
+        "fail_count": 0,
+        "unknown_count": 0,
+        "pass_rate": 1.0,
+        "all_passed": true,
+        "max_abs_pitch_deg": 1.31,
+        "max_abs_roll_deg": 3.14,
+        "max_wheel_twist_m": 0.0026,
+        "max_wheel_step_m": 0.0265,
+        "max_belly_protrusion_m": 0.026,
+        "all_four_wheels_same_coarse_cell_count": 0,
+        "all_four_wheels_distinct_fine_cells_count": 5,
+        "first_failure": null,
+        "uncached": true,
+        "start_recovered": false,
+        "start_recovery_mode": "none",
+        "recovery_offset_xy_m": [
+          0.0,
+          0.0
+        ],
+        "recovery_yaw_delta_rad": 0.0,
+        "raw_start_vctp_status": "PASS",
+        "entry_transition_verified": true,
+        "full_hard_verified": true,
+        "vetting_grade": "FULL_HARD_VERIFIED",
+        "dense_checked_poses": 31,
+        "dense_path_poses": 24,
+        "dense_sweep_poses": 7,
+        "dense_fail_count": 0,
+        "dense_unknown_count": 0,
+        "dense_all_passed": true,
+        "dense_first_failure": null,
+        "audit_step_m": 0.0625,
+        "audit_yaw_step_deg": 7.5
+      },
+      "igha_stats": {
+        "expanded_nodes": 8,
+        "vctp_queries": 456,
+        "vctp_batch_calls": 7,
+        "vctp_rejected_fail": 0,
+        "vctp_rejected_unknown": 0,
+        "uncached_transition_vetting": true,
+        "transition_step_m": 0.0625,
+        "transition_yaw_step_deg": 7.5,
+        "max_expansions": 5000,
+        "budget_exhausted": false,
+        "length_m": 1.3643,
+        "pose_waypoints": 5,
+        "spatial_waypoints": 4,
+        "turn_in_place_count": 1,
+        "reverse_count": 0,
+        "total_heading_change_deg": 111.7
+      },
+      "victim_candidate": {
+        "id": 10,
+        "mean_enu_m": [
+          14.4439,
+          7.4901
+        ],
+        "covariance_enu": [
+          [
+            0.0749,
+            -0.07985
+          ],
+          [
+            -0.07985,
+            0.25421
+          ]
+        ],
+        "radius_95_m": 1.3058,
+        "views": 2,
+        "baseline_m": 4.955,
+        "mean_score": 0.5109,
+        "max_score": 0.5357,
+        "first_timestamp_s": 81.0,
+        "evidence": [
+          "frames/080.jpg",
+          "frames/081.jpg"
+        ]
+      },
+      "priority_tier": 1
+    }
+  ]
+}

@@ -115,6 +115,7 @@ class LocalPolicyExperiment:
         self.latencies_ms = []
         self.pending = None
         self._stall_ticks = 0
+        self._fallback_hold_ticks = 0
 
     def compute(self, inp):
         features = planner_features(inp) if self.recorder is not None or self.model is not None else None
@@ -129,20 +130,35 @@ class LocalPolicyExperiment:
             self.latencies_ms.append((perf_counter() - start) * 1000.0)
             proposal = tuple(action)
 
-        stalled_proposal = (
+        # Detect both zero-speed stalls and narrow-pinch creeping stalls (e.g. 0.01-0.03 m/s
+        # beside a wall) using hysteresis decay so single-tick speed jitter does not reset it,
+        # then hold expert safety fallback briefly (~1.5 s) to clear the pinch cleanly.
+        creeping_stall = (
             proposal is not None
             and inp.dist_to_goal > 0.65
-            and abs(inp.speed_mps) < 0.025
-            and abs(proposal[0]) < 0.025
-            and abs(proposal[1]) < 0.08
+            and abs(inp.speed_mps) < 0.065
+            and abs(proposal[0]) < 0.045
+            and abs(proposal[1]) < 0.14
         )
-        self._stall_ticks = self._stall_ticks + 1 if stalled_proposal else 0
+        if self._fallback_hold_ticks > 0:
+            self._fallback_hold_ticks -= 1
+            hold_fallback = True
+            self._stall_ticks = 0
+        else:
+            if creeping_stall:
+                self._stall_ticks += 1
+            else:
+                self._stall_ticks = max(0, self._stall_ticks - 2)
+            hold_fallback = self._stall_ticks >= 10
+            if hold_fallback:
+                self._fallback_hold_ticks = 14
+                self._stall_ticks = 0
 
         if self.model is None:
             source = "expert"
         elif self.recorder is not None and self.rng.random() < self.expert_mix:
             source = "mixture_expert"
-        elif not self.expert.allow_action(inp, proposal) or self._stall_ticks >= 10:
+        elif not self.expert.allow_action(inp, proposal) or hold_fallback:
             source = "safety_fallback"
             if expert is None:
                 expert = self.expert.compute(inp)
