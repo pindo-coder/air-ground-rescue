@@ -1035,6 +1035,117 @@ class GazeboRos2SensorAdaptersTest(unittest.TestCase):
         self.assertNotIn("delivery", [e["type"] for e in evts_neg])
         self.assertEqual(evts_neg[-1]["skip_reason"], "NO_DETECTION")
 
+    @unittest.skipUnless(HAS_NUMPY and HAS_SCIPY, "numpy and scipy required for perception test")
+    def test_bimodal_gully_foreground_depth_localization(self):
+        import numpy as np
+        from perception import PersonDetector
+
+        det = PersonDetector("surrogate_rgbd", ROOT, bias_std=0.10, view="ground")
+        # Simulate a YOLO rectangular box where 60% of the inner region is a 2.50 m ravine wall
+        # behind a gully victim's head (40% foreground pixels at 1.60 m).
+        depth = np.full((240, 320), 2.50, dtype=np.float32)
+        depth[216:235, 145:161] = 1.60  # foreground head cluster inside bbox [135, 208, 175, 239]
+        det.detect = lambda bgr, dep: [([135, 208, 175, 239], 0.74, None)]
+
+        res = det.localize(
+            np.zeros((240, 320, 3), dtype=np.uint8),
+            depth,
+            pose=np.array([0.0, 0.0, 0.0]),
+            pose_cov=np.diag([0.04 ** 2, 0.04 ** 2, 0.02 ** 2]),
+            attitude=(0.0, 0.0),
+        )
+        self.assertEqual(len(res), 1)
+        self.assertAlmostEqual(res[0]["depth"], 1.60, delta=0.05)
+        self.assertLess(res[0]["depth_mad_m"], 0.05)
+        self.assertLess(res[0]["mean"][0], 1.95)  # Must NOT jump to ~2.7 m background ravine!
+
+    @unittest.skipUnless(HAS_NUMPY and HAS_SCIPY, "numpy and scipy required for start-anchor test")
+    def test_confirm_turn_slope_hold_and_start_anchor_recovery(self):
+        import json
+        import math
+        import tempfile
+        import numpy as np
+        from rescue_mission import select_victim_approach_point
+        from rover_nav_node import RoverMissionCore
+        from survey_map import BLOCKED, FREE, Grid
+
+        grid = Grid(origin=np.array([-6.0, -6.0]), resolution=0.5, shape=(24, 24))
+        states = np.full(grid.shape, FREE, dtype=np.int8)
+        # Put a BLOCKED band along the south edge y < -2.0 so cells at y=-1.8125 are FREE
+        # in the coarse grid yet outside the 0.40 m `usable_fine` clearance boundary.
+        for r in range(grid.shape[0]):
+            if grid.center((r, 0))[1] < -2.0:
+                states[r, :] = BLOCKED
+        planning_cost = np.ones(grid.shape, dtype=np.float32)
+
+        # Start 0.25 m south of usable_fine on FREE ground -> must recover onto usable_fine.
+        plan_free = select_victim_approach_point(
+            grid, states, planning_cost,
+            start_xy=np.array([0.0, -1.8125]),
+            victim_xy=np.array([0.0, 2.0]),
+            rover_radius_m=0.40,
+            planner_mode="astar",
+        )
+        self.assertEqual(plan_free["status"], "PLANNED")
+        self.assertGreaterEqual(len(plan_free["route_xy_m"]), 3)
+
+        # Start inside BLOCKED band -> must NOT recover.
+        plan_blocked = select_victim_approach_point(
+            grid, states, planning_cost,
+            start_xy=np.array([0.0, -2.75]),
+            victim_xy=np.array([0.0, 2.0]),
+            rover_radius_m=0.40,
+            planner_mode="astar",
+        )
+        self.assertNotEqual(plan_blocked["status"], "PLANNED")
+
+        # Verify confirm_turn applies opposite body-X position-hold when sliding forward downhill.
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            fine_shape = (grid.shape[0] * 4, grid.shape[1] * 4)
+            np.savez(
+                run_dir / "uav_map.npz",
+                version=np.int32(1), frame="ENU",
+                origin_xy_m=np.asarray(grid.origin, dtype=np.float32),
+                resolution_m=np.float32(grid.resolution),
+                states=states,
+                ground_z_m=np.zeros(grid.shape, dtype=np.float32),
+                slope_deg=np.zeros(grid.shape, dtype=np.float32),
+                planning_cost=planning_cost,
+                fine_ground_z_m=np.zeros(fine_shape, dtype=np.float32),
+                fine_resolution_m=np.float32(grid.resolution / 4.0),
+            )
+            (run_dir / "map_config.json").write_text(json.dumps({
+                "rover_radius_m": 0.40, "max_slope_deg": 18.0, "deployment_xy_enu_m": [0.0, 0.0],
+            }), encoding="utf-8")
+            (run_dir / "aerial_victims.json").write_text(json.dumps({
+                "candidates": [{
+                    "id": 2, "mean_enu_m": [-1.5, 0.0],
+                    "covariance_enu": [[0.04, 0.0], [0.0, 0.04]],
+                    "radius_95_m": 0.4, "views": 4, "mean_score": 0.7, "max_score": 0.8,
+                }]
+            }), encoding="utf-8")
+            core = RoverMissionCore(
+                run_dir, mode="rescue", planner_mode="astar", local_policy="rule",
+                detector_mode="surrogate_rgbd", max_victims=1, timeout_s=60.0, gps_noise_m=0.0,
+            )
+            core.initialize(0.0, np.array([0.0, 0.0, 0.0]), (0.0, 0.0, -math.pi / 2.0))
+            core.confirm_phase = "turn"
+            core.confirm_sweep_idx = 0
+            core.confirm_turn_elapsed_s = 0.0
+            core.confirm_turn_anchor_xy = np.array([0.0, 0.0])
+            # Facing south (-pi/2) and slid 0.08 m south (+0.08 m in body +X) -> v_hold must be negative!
+            v_cmd, w_cmd, _ = core._step_rescue_confirm(
+                now_s=1.0, dt=0.1,
+                pose_xyz=np.array([0.0, -0.08, 0.0]),
+                rpy_est=(0.0, 0.10, -math.pi / 2.0),
+                bgr=None, depth=None,
+            )
+            self.assertLess(v_cmd, -0.05)
+            self.assertLess(w_cmd, -0.55)
+            if core.telemetry_file is not None:
+                core.telemetry_file.close()
+
 
 if __name__ == "__main__":
     unittest.main()

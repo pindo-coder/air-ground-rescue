@@ -659,6 +659,7 @@ class RoverMissionCore:
                 self.confirm_sweep_idx = 0
                 self.confirm_turn_elapsed_s = 0.0
                 self.confirm_turn_blocked = False
+                self.confirm_turn_anchor_xy = np.asarray(pose_xyz[:2], dtype=float).copy()
                 self.confirm_settle_s = 0.0
                 self.confirm_settle_elapsed_s = 0.0
                 self.confirm_hits = []
@@ -784,8 +785,15 @@ class RoverMissionCore:
                 self.confirm_last_reject = None
                 self.confirm_best = None
                 return 0.0, 0.0, False
-            w_turn = float(np.clip(1.6 * yaw_err, -0.55, 0.55))
-            return 0.0, w_turn, False
+            anchor_xy = getattr(self, "confirm_turn_anchor_xy", None)
+            v_hold = 0.0
+            if anchor_xy is not None:
+                dxy = np.asarray(pose_xyz[:2], dtype=float) - anchor_xy
+                dx_body = float(dxy[0] * math.cos(rpy_est[2]) + dxy[1] * math.sin(rpy_est[2]))
+                if abs(dx_body) > 0.025:
+                    v_hold = float(np.clip(-1.1 * dx_body, -0.14, 0.14))
+            w_turn = float(np.clip(1.8 * yaw_err, -0.75, 0.75))
+            return v_hold, w_turn, False
 
         # Require continuous stationary settle for 2.2 s (capped at 5.0 s wall-time) AND
         # spatially consistent corroboration across >= 2 distinct synchronized RGB-D pairs.
@@ -959,6 +967,7 @@ class RoverMissionCore:
                 self.confirm_sweep_idx = sweep_idx + 1
                 self.confirm_phase = "turn"
                 self.confirm_turn_elapsed_s = 0.0
+                self.confirm_turn_anchor_xy = np.asarray(pose_xyz[:2], dtype=float).copy()
                 return 0.0, 0.0, False
             vid = cand["id"]
             count = self.confirm_reapproach_counts.get(vid, 0)

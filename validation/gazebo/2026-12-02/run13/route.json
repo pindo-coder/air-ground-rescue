@@ -1,0 +1,700 @@
+{
+  "mode": "rescue",
+  "planner": "igha_vctp",
+  "active_victim_id": 11,
+  "goal_xy_m": [
+    -0.6131,
+    -2.6446
+  ],
+  "victim_xy_m": [
+    -1.4293,
+    -1.4326
+  ],
+  "route_xy_m": [
+    [
+      -1.31,
+      -5.17
+    ],
+    [
+      -1.4398,
+      -4.6403
+    ],
+    [
+      -1.2341,
+      -4.1437
+    ],
+    [
+      -0.9303,
+      -3.689
+    ],
+    [
+      -0.7198,
+      -3.1809
+    ],
+    [
+      -0.6131,
+      -2.6446
+    ]
+  ],
+  "route_length_m": 2.7265289177351253,
+  "all_plans": [
+    {
+      "status": "PLANNED",
+      "planner": "igha_vctp",
+      "victim_xy_m": [
+        -1.4293,
+        -1.4326
+      ],
+      "approach_xy_m": [
+        -0.6131,
+        -2.6446
+      ],
+      "approach_yaw_rad": 2.1635,
+      "standoff_m": 1.461,
+      "sunken_target": false,
+      "route_xyyaw_m": [
+        [
+          -1.31,
+          -5.17,
+          2.0516
+        ],
+        [
+          -1.4398,
+          -4.6403,
+          1.5708
+        ],
+        [
+          -1.2341,
+          -4.1437,
+          0.7854
+        ],
+        [
+          -0.9303,
+          -3.689,
+          1.1781
+        ],
+        [
+          -0.7198,
+          -3.1809,
+          1.1781
+        ],
+        [
+          -0.6131,
+          -2.6446,
+          1.5708
+        ]
+      ],
+      "route_length_m": 2.7265289177351253,
+      "astar_length_m": 2.8655460282958187,
+      "vctp_audit": {
+        "surface_source": "uav_map_fine",
+        "fine_resolution_m": 0.125,
+        "checked_poses": 6,
+        "pass_count": 6,
+        "fail_count": 0,
+        "unknown_count": 0,
+        "pass_rate": 1.0,
+        "all_passed": true,
+        "max_abs_pitch_deg": 4.75,
+        "max_abs_roll_deg": 3.22,
+        "max_wheel_twist_m": 0.0014,
+        "max_wheel_step_m": 0.0263,
+        "max_belly_protrusion_m": 0.025,
+        "all_four_wheels_same_coarse_cell_count": 0,
+        "all_four_wheels_distinct_fine_cells_count": 6,
+        "first_failure": null,
+        "uncached": true,
+        "start_recovered": false,
+        "start_recovery_mode": "none",
+        "recovery_offset_xy_m": [
+          0.0,
+          0.0
+        ],
+        "recovery_yaw_delta_rad": 0.0,
+        "raw_start_vctp_status": "PASS",
+        "entry_transition_verified": true,
+        "full_hard_verified": true,
+        "vetting_grade": "FULL_HARD_VERIFIED",
+        "dense_checked_poses": 46,
+        "dense_path_poses": 46,
+        "dense_sweep_poses": 0,
+        "dense_fail_count": 0,
+        "dense_unknown_count": 0,
+        "dense_all_passed": true,
+        "dense_first_failure": null,
+        "audit_step_m": 0.0625,
+        "audit_yaw_step_deg": 7.5
+      },
+      "igha_stats": {
+        "expanded_nodes": 8,
+        "vctp_queries": 539,
+        "vctp_batch_calls": 7,
+        "vctp_rejected_fail": 1,
+        "vctp_rejected_unknown": 0,
+        "uncached_transition_vetting": true,
+        "transition_step_m": 0.0625,
+        "transition_yaw_step_deg": 7.5,
+        "max_expansions": 5000,
+        "budget_exhausted": false,
+        "length_m": 2.7265,
+        "pose_waypoints": 6,
+        "spatial_waypoints": 6,
+        "turn_in_place_count": 0,
+        "reverse_count": 0,
+        "total_heading_change_deg": 117.55
+      },
+      "victim_candidate": {
+        "id": 11,
+        "mean_enu_m": [
+          -1.4293,
+          -1.4326
+        ],
+        "covariance_enu": [
+          [
+            0.07602,
+            -0.02561
+          ],
+          [
+            -0.02561,
+            0.07623
+          ]
+        ],
+        "radius_95_m": 0.7807,
+        "views": 2,
+        "baseline_m": 7.116,
+        "mean_score": 0.4956,
+        "max_score": 0.5355,
+        "first_timestamp_s": 77.0,
+        "evidence": [
+          "frames/076.jpg",
+          "frames/095.jpg"
+        ]
+      },
+      "priority_tier": 1
+    },
+    {
+      "status": "NO_ROUTE",
+      "reason": "ASTAR_FALLBACK_VCTP_REJECTED: FAIL EXCESSIVE_ROLL(16.0deg)@corner_sweep",
+      "budget_exhausted": false,
+      "victim_xy_m": [
+        -18.6347,
+        -13.3762
+      ],
+      "approach_xy_m": [
+        -19.75,
+        -12.75
+      ],
+      "dual_route": {
+        "conservative_status": "NO_ROUTE",
+        "conservative_length_m": null,
+        "conservative_reason": "Start has no confirmed space for the rover footprint.",
+        "optimistic_status": "NO_ROUTE",
+        "optimistic_length_m": null,
+        "optimistic_reason": "Start has no confirmed space for the rover footprint.",
+        "optimistic_route_xy_m": null,
+        "optimistic_waypoint_count": 0,
+        "unconfirmed_clearance_waypoints": 0,
+        "direct_unknown_waypoints": 0,
+        "corridor_unknown_cell_count": 0,
+        "corridor_unknown_cells": [],
+        "changes_reachability": false,
+        "potential_saving_m": null,
+        "unconfirmed_segments": []
+      },
+      "victim_candidate": {
+        "id": 3,
+        "mean_enu_m": [
+          -18.6347,
+          -13.3762
+        ],
+        "covariance_enu": [
+          [
+            0.06226,
+            0.00569
+          ],
+          [
+            0.00569,
+            0.0531
+          ]
+        ],
+        "radius_95_m": 0.624,
+        "views": 2,
+        "baseline_m": 4.925,
+        "mean_score": 0.656,
+        "max_score": 0.6586,
+        "first_timestamp_s": 38.0,
+        "evidence": [
+          "frames/037.jpg",
+          "frames/038.jpg"
+        ]
+      },
+      "priority_tier": 1
+    },
+    {
+      "status": "PLANNED",
+      "planner": "astar_fallback",
+      "fallback_reason": "NO_CONFIRMED_ROUTE",
+      "victim_xy_m": [
+        -17.7546,
+        6.1039
+      ],
+      "approach_xy_m": [
+        -18.1875,
+        7.3125
+      ],
+      "approach_yaw_rad": -1.2269,
+      "standoff_m": 1.284,
+      "sunken_target": false,
+      "route_length_m": 50.03186986493337,
+      "vctp_audit": {
+        "surface_source": "uav_map_fine",
+        "fine_resolution_m": 0.125,
+        "uncached": true,
+        "audit_step_m": 0.0625,
+        "audit_yaw_step_deg": 7.5,
+        "checked_poses": 1296,
+        "path_poses": 836,
+        "sweep_poses": 460,
+        "pass_count": 1296,
+        "fail_count": 0,
+        "unknown_count": 0,
+        "pass_rate": 1.0,
+        "all_passed": true,
+        "max_abs_pitch_deg": 16.0,
+        "max_abs_roll_deg": 12.9,
+        "max_wheel_twist_m": 0.0041,
+        "max_wheel_step_m": 0.0972,
+        "max_belly_protrusion_m": 0.0418,
+        "first_failure": null,
+        "failed_xy_m": [],
+        "unknown_xy_m": []
+      },
+      "victim_candidate": {
+        "id": 6,
+        "mean_enu_m": [
+          -17.7546,
+          6.1039
+        ],
+        "covariance_enu": [
+          [
+            0.06781,
+            -0.00234
+          ],
+          [
+            -0.00234,
+            0.05724
+          ]
+        ],
+        "radius_95_m": 0.6397,
+        "views": 2,
+        "baseline_m": 8.114,
+        "mean_score": 0.5787,
+        "max_score": 0.5842,
+        "first_timestamp_s": 73.0,
+        "evidence": [
+          "frames/072.jpg",
+          "frames/098.jpg"
+        ]
+      },
+      "priority_tier": 1
+    },
+    {
+      "status": "PLANNED",
+      "planner": "astar_fallback",
+      "fallback_reason": "NO_CONFIRMED_ROUTE",
+      "victim_xy_m": [
+        14.4439,
+        7.4901
+      ],
+      "approach_xy_m": [
+        14.8125,
+        8.8125
+      ],
+      "approach_yaw_rad": -1.8426,
+      "standoff_m": 1.373,
+      "sunken_target": false,
+      "route_length_m": 47.573942769826566,
+      "vctp_audit": {
+        "surface_source": "uav_map_fine",
+        "fine_resolution_m": 0.125,
+        "uncached": true,
+        "audit_step_m": 0.0625,
+        "audit_yaw_step_deg": 7.5,
+        "checked_poses": 1377,
+        "path_poses": 805,
+        "sweep_poses": 572,
+        "pass_count": 1377,
+        "fail_count": 0,
+        "unknown_count": 0,
+        "pass_rate": 1.0,
+        "all_passed": true,
+        "max_abs_pitch_deg": 16.0,
+        "max_abs_roll_deg": 13.96,
+        "max_wheel_twist_m": 0.0076,
+        "max_wheel_step_m": 0.1095,
+        "max_belly_protrusion_m": 0.0557,
+        "first_failure": null,
+        "failed_xy_m": [],
+        "unknown_xy_m": []
+      },
+      "victim_candidate": {
+        "id": 10,
+        "mean_enu_m": [
+          14.4439,
+          7.4901
+        ],
+        "covariance_enu": [
+          [
+            0.0749,
+            -0.07985
+          ],
+          [
+            -0.07985,
+            0.25421
+          ]
+        ],
+        "radius_95_m": 1.3058,
+        "views": 2,
+        "baseline_m": 4.955,
+        "mean_score": 0.5109,
+        "max_score": 0.5357,
+        "first_timestamp_s": 81.0,
+        "evidence": [
+          "frames/080.jpg",
+          "frames/081.jpg"
+        ]
+      },
+      "priority_tier": 1
+    },
+    {
+      "status": "PLANNED",
+      "planner": "astar_fallback",
+      "fallback_reason": "NO_CONFIRMED_ROUTE",
+      "victim_xy_m": [
+        18.9722,
+        -8.4383
+      ],
+      "approach_xy_m": [
+        19.8125,
+        -7.1875
+      ],
+      "approach_yaw_rad": -2.1624,
+      "standoff_m": 1.507,
+      "sunken_target": false,
+      "route_length_m": 67.14199851471051,
+      "vctp_audit": {
+        "surface_source": "uav_map_fine",
+        "fine_resolution_m": 0.125,
+        "uncached": true,
+        "audit_step_m": 0.0625,
+        "audit_yaw_step_deg": 7.5,
+        "checked_poses": 1889,
+        "path_poses": 1128,
+        "sweep_poses": 761,
+        "pass_count": 1889,
+        "fail_count": 0,
+        "unknown_count": 0,
+        "pass_rate": 1.0,
+        "all_passed": true,
+        "max_abs_pitch_deg": 16.0,
+        "max_abs_roll_deg": 13.96,
+        "max_wheel_twist_m": 0.0076,
+        "max_wheel_step_m": 0.1095,
+        "max_belly_protrusion_m": 0.0557,
+        "first_failure": null,
+        "failed_xy_m": [],
+        "unknown_xy_m": []
+      },
+      "victim_candidate": {
+        "id": 7,
+        "mean_enu_m": [
+          18.9722,
+          -8.4383
+        ],
+        "covariance_enu": [
+          [
+            0.12933,
+            -0.12213
+          ],
+          [
+            -0.12213,
+            0.24311
+          ]
+        ],
+        "radius_95_m": 1.3867,
+        "views": 2,
+        "baseline_m": 16.945,
+        "mean_score": 0.5709,
+        "max_score": 0.5878,
+        "first_timestamp_s": 48.0,
+        "evidence": [
+          "frames/047.jpg",
+          "frames/080.jpg"
+        ]
+      },
+      "priority_tier": 1
+    },
+    {
+      "status": "NO_ROUTE",
+      "reason": "ASTAR_FALLBACK_VCTP_REJECTED: FAIL EXCESSIVE_ROLL(16.0deg)@corner_sweep",
+      "budget_exhausted": false,
+      "victim_xy_m": [
+        -24.63,
+        -11.3936
+      ],
+      "approach_xy_m": [
+        -24.25,
+        -12.75
+      ],
+      "dual_route": {
+        "conservative_status": "NO_ROUTE",
+        "conservative_length_m": null,
+        "conservative_reason": "Start has no confirmed space for the rover footprint.",
+        "optimistic_status": "NO_ROUTE",
+        "optimistic_length_m": null,
+        "optimistic_reason": "Start has no confirmed space for the rover footprint.",
+        "optimistic_route_xy_m": null,
+        "optimistic_waypoint_count": 0,
+        "unconfirmed_clearance_waypoints": 0,
+        "direct_unknown_waypoints": 0,
+        "corridor_unknown_cell_count": 0,
+        "corridor_unknown_cells": [],
+        "changes_reachability": false,
+        "potential_saving_m": null,
+        "unconfirmed_segments": []
+      },
+      "victim_candidate": {
+        "id": 8,
+        "mean_enu_m": [
+          -24.63,
+          -11.3936
+        ],
+        "covariance_enu": [
+          [
+            0.1271,
+            0.00548
+          ],
+          [
+            0.00548,
+            0.06333
+          ]
+        ],
+        "radius_95_m": 0.8742,
+        "views": 2,
+        "baseline_m": 7.115,
+        "mean_score": 0.5446,
+        "max_score": 0.5799,
+        "first_timestamp_s": 39.0,
+        "evidence": [
+          "frames/038.jpg",
+          "frames/063.jpg"
+        ]
+      },
+      "priority_tier": 1
+    },
+    {
+      "status": "PLANNED",
+      "planner": "astar_fallback",
+      "fallback_reason": "NO_CONFIRMED_ROUTE",
+      "victim_xy_m": [
+        25.5246,
+        -0.3875
+      ],
+      "approach_xy_m": [
+        24.8125,
+        0.8125
+      ],
+      "approach_yaw_rad": -1.0352,
+      "standoff_m": 1.395,
+      "sunken_target": false,
+      "route_length_m": 63.2948638344931,
+      "vctp_audit": {
+        "surface_source": "uav_map_fine",
+        "fine_resolution_m": 0.125,
+        "uncached": true,
+        "audit_step_m": 0.0625,
+        "audit_yaw_step_deg": 7.5,
+        "checked_poses": 1819,
+        "path_poses": 1067,
+        "sweep_poses": 752,
+        "pass_count": 1819,
+        "fail_count": 0,
+        "unknown_count": 0,
+        "pass_rate": 1.0,
+        "all_passed": true,
+        "max_abs_pitch_deg": 16.0,
+        "max_abs_roll_deg": 13.96,
+        "max_wheel_twist_m": 0.0076,
+        "max_wheel_step_m": 0.1095,
+        "max_belly_protrusion_m": 0.0557,
+        "first_failure": null,
+        "failed_xy_m": [],
+        "unknown_xy_m": []
+      },
+      "victim_candidate": {
+        "id": 4,
+        "mean_enu_m": [
+          25.5246,
+          -0.3875
+        ],
+        "covariance_enu": [
+          [
+            0.05114,
+            -0.03247
+          ],
+          [
+            -0.03247,
+            0.38233
+          ]
+        ],
+        "radius_95_m": 1.5197,
+        "views": 2,
+        "baseline_m": 14.264,
+        "mean_score": 0.6425,
+        "max_score": 0.7641,
+        "first_timestamp_s": 55.0,
+        "evidence": [
+          "frames/054.jpg",
+          "frames/089.jpg"
+        ]
+      },
+      "priority_tier": 1
+    },
+    {
+      "status": "PLANNED",
+      "planner": "astar_fallback",
+      "fallback_reason": "NO_CONFIRMED_ROUTE",
+      "victim_xy_m": [
+        -22.0095,
+        20.4875
+      ],
+      "approach_xy_m": [
+        -21.1875,
+        19.3125
+      ],
+      "approach_yaw_rad": 2.1812,
+      "standoff_m": 1.434,
+      "sunken_target": false,
+      "route_length_m": 50.50345724427655,
+      "vctp_audit": {
+        "surface_source": "uav_map_fine",
+        "fine_resolution_m": 0.125,
+        "uncached": true,
+        "audit_step_m": 0.0625,
+        "audit_yaw_step_deg": 7.5,
+        "checked_poses": 1349,
+        "path_poses": 846,
+        "sweep_poses": 503,
+        "pass_count": 1349,
+        "fail_count": 0,
+        "unknown_count": 0,
+        "pass_rate": 1.0,
+        "all_passed": true,
+        "max_abs_pitch_deg": 16.0,
+        "max_abs_roll_deg": 12.9,
+        "max_wheel_twist_m": 0.0041,
+        "max_wheel_step_m": 0.0972,
+        "max_belly_protrusion_m": 0.0418,
+        "first_failure": null,
+        "failed_xy_m": [],
+        "unknown_xy_m": []
+      },
+      "victim_candidate": {
+        "id": 5,
+        "mean_enu_m": [
+          -22.0095,
+          20.4875
+        ],
+        "covariance_enu": [
+          [
+            0.07301,
+            0.00373
+          ],
+          [
+            0.00373,
+            0.11673
+          ]
+        ],
+        "radius_95_m": 0.8374,
+        "views": 2,
+        "baseline_m": 14.242,
+        "mean_score": 0.5789,
+        "max_score": 0.5952,
+        "first_timestamp_s": 107.0,
+        "evidence": [
+          "frames/106.jpg",
+          "frames/141.jpg"
+        ]
+      },
+      "priority_tier": 1
+    },
+    {
+      "status": "PLANNED",
+      "planner": "astar_fallback",
+      "fallback_reason": "NO_CONFIRMED_ROUTE",
+      "victim_xy_m": [
+        -34.5292,
+        20.1055
+      ],
+      "approach_xy_m": [
+        -33.1875,
+        20.3125
+      ],
+      "approach_yaw_rad": -2.9885,
+      "standoff_m": 1.358,
+      "sunken_target": false,
+      "route_length_m": 73.7966610111416,
+      "vctp_audit": {
+        "surface_source": "uav_map_fine",
+        "fine_resolution_m": 0.125,
+        "uncached": true,
+        "audit_step_m": 0.0625,
+        "audit_yaw_step_deg": 7.5,
+        "checked_poses": 1951,
+        "path_poses": 1234,
+        "sweep_poses": 717,
+        "pass_count": 1951,
+        "fail_count": 0,
+        "unknown_count": 0,
+        "pass_rate": 1.0,
+        "all_passed": true,
+        "max_abs_pitch_deg": 16.0,
+        "max_abs_roll_deg": 13.48,
+        "max_wheel_twist_m": 0.0057,
+        "max_wheel_step_m": 0.0989,
+        "max_belly_protrusion_m": 0.0418,
+        "first_failure": null,
+        "failed_xy_m": [],
+        "unknown_xy_m": []
+      },
+      "victim_candidate": {
+        "id": 9,
+        "mean_enu_m": [
+          -34.5292,
+          20.1055
+        ],
+        "covariance_enu": [
+          [
+            0.11593,
+            -0.03292
+          ],
+          [
+            -0.03292,
+            0.0713
+          ]
+        ],
+        "radius_95_m": 0.8939,
+        "views": 2,
+        "baseline_m": 7.637,
+        "mean_score": 0.5274,
+        "max_score": 0.5351,
+        "first_timestamp_s": 138.0,
+        "evidence": [
+          "frames/137.jpg",
+          "frames/139.jpg"
+        ]
+      },
+      "priority_tier": 1
+    }
+  ]
+}

@@ -390,7 +390,7 @@ class OnboardObstacleMap:
     """
 
     def __init__(self, grid, prior_states, ground_z_m, planning_cost, rover_radius_m,
-                 confirm_frames=2, subdiv=4, prior_margin_m=0.25, obstacle_margin_m=0.33,
+                 confirm_frames=2, subdiv=4, prior_margin_m=0.25, obstacle_margin_m=0.30,
                  blocked_margin_m=0.36, allow_miss_only_clear=False):
         self.grid = grid
         self.prior_states = np.asarray(prior_states, dtype=np.int8).copy()

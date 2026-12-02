@@ -1,0 +1,88 @@
+{
+  "simulator": "gazebo_harmonic_ros2",
+  "mode": "rescue",
+  "status": "MISSION_SUCCESS",
+  "rover_status": "MISSION_SUCCESS",
+  "mission_success": true,
+  "target_deliveries": 1,
+  "aerial_candidates_total": 1,
+  "aerial_candidates_audit": [
+    {
+      "candidate_id": 2,
+      "nearest_truth_victim_id": 3,
+      "error_m": 0.3221,
+      "views": 4
+    }
+  ],
+  "total_reports": 1,
+  "effective_reports": 1,
+  "false_reports": 0,
+  "valid_cross_view_reports": 1,
+  "delivered_people": 1,
+  "delivery_checks": [
+    {
+      "victim_id": 2,
+      "time_s": 47.7,
+      "distance_m": 1.2989,
+      "stationary_s": 5.5,
+      "valid": true
+    }
+  ],
+  "deliveries": [
+    {
+      "track_id": 2,
+      "true_distance_m": 1.2989,
+      "valid": true,
+      "actual_drop_xy": [
+        -1.3847,
+        -5.2081
+      ]
+    }
+  ],
+  "localization_rmse_m": 0.4865,
+  "collisions": 0,
+  "chassis_contacts": 0,
+  "path_length_m": 3.558,
+  "max_abs_roll_deg": 6.49,
+  "max_abs_pitch_deg": 5.99,
+  "rover_legs": [
+    {
+      "victim_id": 2,
+      "status": "DELIVERED",
+      "confirm_token": "confirm_v2_47.7",
+      "planner": "local_observation_approach",
+      "route_length_m": 1.305,
+      "cross_view": true,
+      "confirm_hits": 19,
+      "fused_xy_m": [
+        -2.8485,
+        -5.2511
+      ],
+      "settled_s": 2.3
+    }
+  ],
+  "injected_obstacles": [],
+  "rover_pose_error_m": {
+    "median": 0.025,
+    "p90": 0.045,
+    "max": 0.074
+  },
+  "planner": "igha_vctp",
+  "detector": "yolo",
+  "local_policy": "neural",
+  "total_rescue_duration_s": 47.4,
+  "safety_smoothness": {
+    "min_safety_margin_m": -0.0265,
+    "min_dynamic_margin_m": null,
+    "p05_safety_margin_m": 0.0206,
+    "mean_safety_margin_m": 0.1396,
+    "j_avoid_integral": 184.383,
+    "rms_jerk_mps3": 1.9681,
+    "mean_abs_roll_deg": 2.9,
+    "mean_abs_pitch_deg": 4.14,
+    "mean_speed_mps": 0.0744
+  },
+  "min_safety_margin_m": -0.0265,
+  "j_avoid_integral": 184.383,
+  "rms_jerk_mps3": 1.9681
+}

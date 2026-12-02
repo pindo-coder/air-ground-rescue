@@ -125,7 +125,8 @@ class PersonDetector:
         for bbox, score, mask in raw_boxes:
             x1,y1,x2,y2 = bbox
             x1,x2,y1,y2 = max(0,x1),min(width,x2),max(0,y1),min(height,y2)
-            if mask is None:
+            bbox_only = mask is None
+            if bbox_only:
                 mask = np.zeros(depth.shape, bool)
                 dx,dy = max(1,(x2-x1)//5),max(1,(y2-y1)//5)
                 mask[y1+dy:y2-dy,x1+dx:x2-dx] = True
@@ -142,6 +143,15 @@ class PersonDetector:
                     reason="SPARSE_DEPTH",
                 ))
                 continue
+            if bbox_only:
+                # Extract the foreground depth cluster (25th-percentile anchor ± 0.35 m) so a
+                # rectangular YOLO box around a partial/gully victim does not jump onto a deeper
+                # background ravine or slope filling >50% of the box.
+                fg_anchor = float(np.percentile(depth[use], 25))
+                fg_use = use & (np.abs(depth - fg_anchor) <= 0.35)
+                if int(np.count_nonzero(fg_use)) >= 5:
+                    use = fg_use
+                    valid_px = int(np.count_nonzero(use))
             rows,cols = np.nonzero(use)
             z = float(np.median(depth[use]))
             mad = float(np.median(np.abs(depth[use]-z)))

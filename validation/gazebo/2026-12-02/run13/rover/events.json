@@ -1,0 +1,259 @@
+[
+  {
+    "time_s": 561.9,
+    "type": "report",
+    "victim_id": 1,
+    "confirm_token": "confirm_v1_561.9",
+    "onboard_confirmed": true,
+    "xy_enu_m": [
+      1.8088,
+      0.5536
+    ],
+    "cross_view": true,
+    "aerial_score": 0.6635,
+    "rover_score": 0.6515,
+    "confirm_hits": 7,
+    "target_bearing_deg": 5.7,
+    "det_bearing_deg": 1.5,
+    "rover_pose_xy_m": [
+      0.6164,
+      -0.1274
+    ],
+    "settled_s": 2.2,
+    "delivery_margin": {
+      "within_margin": true,
+      "within_hard_limit": true,
+      "d_aerial_m": 1.4631,
+      "d_fused_m": 1.3731,
+      "d_conservative_m": 1.4631,
+      "sigma_total_m": 0.2119,
+      "safe_standoff_ceiling_m": 1.5,
+      "hard_limit_m": 1.7,
+      "shortfall_m": 0.0
+    }
+  },
+  {
+    "time_s": 561.9,
+    "type": "delivery",
+    "victim_id": 1,
+    "confirm_token": "confirm_v1_561.9",
+    "onboard_confirmed": true,
+    "victim_xy_m": [
+      1.8088,
+      0.5536
+    ],
+    "rover_xy_m": [
+      0.6164,
+      -0.1274
+    ],
+    "rover_yaw_rad": 0.4616,
+    "confirm_hits": 7,
+    "settled_s": 2.2
+  },
+  {
+    "type": "DELIVERY_REAPPROACH",
+    "victim_id": 2,
+    "time_s": 646.7,
+    "delivery_margin": {
+      "within_margin": false,
+      "within_hard_limit": false,
+      "d_aerial_m": 1.7986,
+      "d_fused_m": 1.8735,
+      "d_conservative_m": 1.8735,
+      "sigma_total_m": 0.2164,
+      "safe_standoff_ceiling_m": 1.5,
+      "hard_limit_m": 1.7,
+      "shortfall_m": 0.3735
+    },
+    "new_approach_xy_m": [
+      -1.4375,
+      -5.0625
+    ]
+  },
+  {
+    "time_s": 660.1,
+    "type": "report",
+    "victim_id": 2,
+    "confirm_token": "confirm_v2_660.1",
+    "onboard_confirmed": true,
+    "xy_enu_m": [
+      -2.8295,
+      -5.3134
+    ],
+    "cross_view": true,
+    "aerial_score": 0.5472,
+    "rover_score": 0.7954,
+    "confirm_hits": 18,
+    "target_bearing_deg": -5.0,
+    "det_bearing_deg": -7.8,
+    "rover_pose_xy_m": [
+      -1.31,
+      -5.17
+    ],
+    "settled_s": 2.3,
+    "delivery_margin": {
+      "within_margin": false,
+      "within_hard_limit": true,
+      "d_aerial_m": 1.4971,
+      "d_fused_m": 1.5263,
+      "d_conservative_m": 1.5263,
+      "sigma_total_m": 0.2164,
+      "safe_standoff_ceiling_m": 1.5,
+      "hard_limit_m": 1.7,
+      "shortfall_m": 0.0263
+    }
+  },
+  {
+    "time_s": 660.1,
+    "type": "delivery",
+    "victim_id": 2,
+    "confirm_token": "confirm_v2_660.1",
+    "onboard_confirmed": true,
+    "victim_xy_m": [
+      -2.8295,
+      -5.3134
+    ],
+    "rover_xy_m": [
+      -1.31,
+      -5.17
+    ],
+    "rover_yaw_rad": 2.0516,
+    "confirm_hits": 18,
+    "settled_s": 2.3
+  },
+  {
+    "time_s": 698.6,
+    "type": "LEG_ABORTED",
+    "victim_id": 11,
+    "reason": "OBSTACLE_BLOCKED_NO_CONFIRMED_DETOUR: onboard obstacle blocks corridor; detour would enter unconfirmed (unknown) terrain",
+    "rover_xy_m": [
+      -1.3341,
+      -5.1946
+    ],
+    "rover_yaw_rad": 1.9539,
+    "replan_count": 2,
+    "controller_events": [
+      {
+        "time_s": 697.1,
+        "type": "REPLAN_SUCCESS",
+        "trigger": "ONBOARD_OBSTACLE_ON_ROUTE@wp1",
+        "detail": "REPLANNED_DIRECT",
+        "new_length_m": 2.712,
+        "waypoints": 11,
+        "vctp_audited": true,
+        "vctp_retries": 0,
+        "replan_elapsed_ms": 3.99,
+        "rover_xy": [
+          -1.3202422113781083,
+          -5.1776284716293075
+        ]
+      },
+      {
+        "time_s": 697.2,
+        "type": "OBSTACLE_CELLS_BLOCKED",
+        "cells": [
+          {
+            "row": 202,
+            "col": 323,
+            "xy_m": [
+              -1.5625,
+              -4.6875
+            ],
+            "source": "rgbd"
+          },
+          {
+            "row": 201,
+            "col": 323,
+            "xy_m": [
+              -1.5625,
+              -4.8125
+            ],
+            "source": "rgbd"
+          }
+        ],
+        "total_new": 2,
+        "rover_xy": [
+          -1.323655287239873,
+          -5.186499834641446
+        ]
+      },
+      {
+        "time_s": 697.2,
+        "type": "REPLAN_SUCCESS",
+        "trigger": "ROUTE_SEG_INVALIDATED@(np.int64(199), np.int64(325))",
+        "detail": "REPLANNED_DIRECT",
+        "new_length_m": 2.681,
+        "waypoints": 11,
+        "vctp_audited": true,
+        "vctp_retries": 0,
+        "replan_elapsed_ms": 4.033,
+        "rover_xy": [
+          -1.323655287239873,
+          -5.186499834641446
+        ]
+      },
+      {
+        "time_s": 697.6,
+        "type": "OBSTACLE_CELLS_BLOCKED",
+        "cells": [
+          {
+            "row": 202,
+            "col": 324,
+            "xy_m": [
+              -1.4375,
+              -4.6875
+            ],
+            "source": "rgbd"
+          }
+        ],
+        "total_new": 1,
+        "rover_xy": [
+          -1.305613839844836,
+          -5.1936719470482995
+        ]
+      },
+      {
+        "time_s": 697.6,
+        "type": "REPLAN_FAILED",
+        "trigger": "ROUTE_CELL_INVALIDATED@(np.int64(202), np.int64(326))",
+        "reason": "OBSTACLE_BLOCKED_NO_CONFIRMED_DETOUR: onboard obstacle blocks corridor; detour would enter unconfirmed (unknown) terrain",
+        "vctp_audited": true,
+        "replan_elapsed_ms": 2.271,
+        "rover_xy": [
+          -1.305613839844836,
+          -5.1936719470482995
+        ]
+      },
+      {
+        "time_s": 698.0,
+        "type": "OBSTACLE_CELLS_BLOCKED",
+        "cells": [
+          {
+            "row": 201,
+            "col": 322,
+            "xy_m": [
+              -1.6875,
+              -4.8125
+            ],
+            "source": "rgbd"
+          }
+        ],
+        "total_new": 1,
+        "rover_xy": [
+          -1.3404849498853926,
+          -5.210510988297617
+        ]
+      },
+      {
+        "time_s": 698.6,
+        "type": "STOPPED_SAFE",
+        "reason": "OBSTACLE_BLOCKED_NO_CONFIRMED_DETOUR: onboard obstacle blocks corridor; detour would enter unconfirmed (unknown) terrain",
+        "rover_xy": [
+          -1.334122625396243,
+          -5.194630918548613
+        ],
+        "dist_to_goal_m": 2.623
+      }
+    ]
+  }
+]

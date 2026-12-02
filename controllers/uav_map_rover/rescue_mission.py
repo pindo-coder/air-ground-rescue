@@ -389,6 +389,44 @@ def select_victim_approach_point(grid, states, planning_cost, start_xy, victim_x
             dual_route=dual,
         )
 
+    def _find_start_anchor():
+        """If rover settled 1-3 fine cells outside `usable_fine` on FREE ground, find nearest safe anchor."""
+        sfc = fine_grid.cell(start_xy)
+        if fine_grid.contains(sfc) and usable_fine[sfc]:
+            return start_xy, False
+        sc = grid.cell(start_xy)
+        if not grid.contains(sc) or int(states[sc]) != FREE:
+            return start_xy, False
+        cands = []
+        for dr in range(-4, 5):
+            for dc in range(-4, 5):
+                fc = (sfc[0] + dr, sfc[1] + dc)
+                if not fine_grid.contains(fc) or not usable_fine[fc]:
+                    continue
+                axy_c = np.asarray(fine_grid.center(fc), dtype=float)
+                d = float(np.linalg.norm(axy_c - start_xy))
+                if d > 0.48:
+                    continue
+                ok_seg = True
+                for t in np.linspace(0.0, 1.0, max(3, int(math.ceil(d / 0.06)) + 1)):
+                    pt = start_xy + float(t) * (axy_c - start_xy)
+                    cc = grid.cell(pt)
+                    fpc = fine_grid.cell(pt)
+                    if not grid.contains(cc) or int(states[cc]) != FREE:
+                        ok_seg = False
+                        break
+                    if eff_fine_blocked is not None and fine_grid.contains(fpc) and eff_fine_blocked[fpc]:
+                        ok_seg = False
+                        break
+                if ok_seg:
+                    cands.append((d, axy_c))
+        if not cands:
+            return start_xy, False
+        cands.sort(key=lambda item: item[0])
+        return cands[0][1], True
+
+    plan_start_xy, used_start_anchor = _find_start_anchor()
+
     if is_sunken_target and not allow_reverse and vctp is not None and planner_mode == "igha_vctp":
         # Face a low target before entering its narrow rim. A safe position
         # there may have insufficient evidence for turning the chassis in place.
@@ -403,11 +441,14 @@ def select_victim_approach_point(grid, states, planning_cost, start_xy, victim_x
                 if not all(fine_grid.contains(cell) and usable_fine[cell] for cell in cells):
                     continue
                 try:
-                    incoming = _astar_on_mask(fine_grid, usable_fine, start_xy, staging, fine_cost)
+                    incoming = _astar_on_mask(fine_grid, usable_fine, plan_start_xy, staging, fine_cost)
                 except ValueError:
                     continue
                 incoming = OnboardObstacleMap._thin_route(incoming, spacing_m=0.25)
-                incoming[0] = start_xy
+                if used_start_anchor:
+                    incoming = np.vstack((start_xy[None, :], incoming))
+                else:
+                    incoming[0] = start_xy
                 path = np.vstack((incoming, segment[::3]))
                 audit = vctp.audit_path_and_sweep(path, start_yaw=start_yaw)
                 if audit["all_passed"]:
@@ -425,8 +466,10 @@ def select_victim_approach_point(grid, states, planning_cost, start_xy, victim_x
     astar_candidates = []
     for _, base_local_score, standoff, approach_yaw, axy, vctp_ok in candidates[:10]:
         try:
-            fine_path = _astar_on_mask(fine_grid, usable_fine, start_xy, axy, fine_cost)
+            fine_path = _astar_on_mask(fine_grid, usable_fine, plan_start_xy, axy, fine_cost)
             astar_path = OnboardObstacleMap._thin_route(fine_path, spacing_m=0.25)
+            if used_start_anchor:
+                astar_path = np.vstack((start_xy[None, :], astar_path))
             astar_len = float(np.linalg.norm(np.diff(astar_path, axis=0), axis=1).sum())
             mid_pts = astar_path[:-3]
             min_mid_d = float(np.min(np.linalg.norm(mid_pts - victim_xy, axis=1))) if len(mid_pts) else standoff

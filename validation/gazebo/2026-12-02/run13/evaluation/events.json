@@ -1,0 +1,108 @@
+{
+  "reports": [
+    {
+      "time_s": 561.9,
+      "type": "report",
+      "victim_id": 1,
+      "confirm_token": "confirm_v1_561.9",
+      "onboard_confirmed": true,
+      "xy_enu_m": [
+        1.8088,
+        0.5536
+      ],
+      "cross_view": true,
+      "aerial_score": 0.6635,
+      "rover_score": 0.6515,
+      "confirm_hits": 7,
+      "target_bearing_deg": 5.7,
+      "det_bearing_deg": 1.5,
+      "rover_pose_xy_m": [
+        0.6164,
+        -0.1274
+      ],
+      "settled_s": 2.2,
+      "delivery_margin": {
+        "within_margin": true,
+        "within_hard_limit": true,
+        "d_aerial_m": 1.4631,
+        "d_fused_m": 1.3731,
+        "d_conservative_m": 1.4631,
+        "sigma_total_m": 0.2119,
+        "safe_standoff_ceiling_m": 1.5,
+        "hard_limit_m": 1.7,
+        "shortfall_m": 0.0
+      }
+    },
+    {
+      "time_s": 660.1,
+      "type": "report",
+      "victim_id": 2,
+      "confirm_token": "confirm_v2_660.1",
+      "onboard_confirmed": true,
+      "xy_enu_m": [
+        -2.8295,
+        -5.3134
+      ],
+      "cross_view": true,
+      "aerial_score": 0.5472,
+      "rover_score": 0.7954,
+      "confirm_hits": 18,
+      "target_bearing_deg": -5.0,
+      "det_bearing_deg": -7.8,
+      "rover_pose_xy_m": [
+        -1.31,
+        -5.17
+      ],
+      "settled_s": 2.3,
+      "delivery_margin": {
+        "within_margin": false,
+        "within_hard_limit": true,
+        "d_aerial_m": 1.4971,
+        "d_fused_m": 1.5263,
+        "d_conservative_m": 1.5263,
+        "sigma_total_m": 0.2164,
+        "safe_standoff_ceiling_m": 1.5,
+        "hard_limit_m": 1.7,
+        "shortfall_m": 0.0263
+      }
+    }
+  ],
+  "deliveries": [
+    {
+      "time_s": 561.9,
+      "type": "delivery",
+      "victim_id": 1,
+      "confirm_token": "confirm_v1_561.9",
+      "onboard_confirmed": true,
+      "victim_xy_m": [
+        1.8088,
+        0.5536
+      ],
+      "rover_xy_m": [
+        0.6164,
+        -0.1274
+      ],
+      "rover_yaw_rad": 0.4616,
+      "confirm_hits": 7,
+      "settled_s": 2.2
+    },
+    {
+      "time_s": 660.1,
+      "type": "delivery",
+      "victim_id": 2,
+      "confirm_token": "confirm_v2_660.1",
+      "onboard_confirmed": true,
+      "victim_xy_m": [
+        -2.8295,
+        -5.3134
+      ],
+      "rover_xy_m": [
+        -1.31,
+        -5.17
+      ],
+      "rover_yaw_rad": 2.0516,
+      "confirm_hits": 18,
+      "settled_s": 2.3
+    }
+  ]
+}
