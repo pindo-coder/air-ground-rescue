@@ -1,0 +1,195 @@
+{
+  "mode": "rescue",
+  "planner": "local_observation_approach",
+  "active_victim_id": 2,
+  "goal_xy_m": [
+    -1.4375,
+    -5.0625
+  ],
+  "victim_xy_m": [
+    -2.7873,
+    -5.4123
+  ],
+  "route_xy_m": [
+    [
+      -0.9810016549513175,
+      -6.0145707672763145
+    ],
+    [
+      -0.9375,
+      -5.8125
+    ],
+    [
+      -1.0625,
+      -5.5625
+    ],
+    [
+      -1.0625,
+      -5.3125
+    ],
+    [
+      -1.3125,
+      -5.0625
+    ],
+    [
+      -1.4375,
+      -5.0625
+    ]
+  ],
+  "route_length_m": 1.2147621271883058,
+  "all_plans": [
+    {
+      "status": "PLANNED",
+      "planner": "local_observation_approach",
+      "victim_xy_m": [
+        -2.7873,
+        -5.4123
+      ],
+      "approach_xy_m": [
+        -1.4375,
+        -5.0625
+      ],
+      "approach_yaw_rad": -2.88802140319246,
+      "standoff_m": 1.3943887836611424,
+      "sunken_target": true,
+      "route_length_m": 1.2147621271883058,
+      "vctp_audit": {
+        "surface_source": "uav_map_fine",
+        "fine_resolution_m": 0.125,
+        "uncached": true,
+        "audit_step_m": 0.0625,
+        "audit_yaw_step_deg": 7.5,
+        "checked_poses": 60,
+        "path_poses": 21,
+        "sweep_poses": 39,
+        "pass_count": 60,
+        "fail_count": 0,
+        "unknown_count": 0,
+        "pass_rate": 1.0,
+        "all_passed": true,
+        "max_abs_pitch_deg": 7.23,
+        "max_abs_roll_deg": 6.91,
+        "max_wheel_twist_m": 0.0035,
+        "max_wheel_step_m": 0.0511,
+        "max_belly_protrusion_m": 0.0287,
+        "first_failure": null,
+        "failed_xy_m": [],
+        "unknown_xy_m": []
+      },
+      "victim_candidate": {
+        "id": 2,
+        "mean_enu_m": [
+          -2.7873,
+          -5.4123
+        ],
+        "covariance_enu": [
+          [
+            0.06755,
+            0.01973
+          ],
+          [
+            0.01973,
+            0.08977
+          ]
+        ],
+        "radius_95_m": 0.7791,
+        "views": 4,
+        "baseline_m": 12.311,
+        "mean_score": 0.5472,
+        "max_score": 0.6106,
+        "first_timestamp_s": 61.0,
+        "evidence": [
+          "frames/060.jpg",
+          "frames/061.jpg",
+          "frames/076.jpg",
+          "frames/077.jpg"
+        ]
+      },
+      "priority_tier": 0,
+      "delivery_confirmation": {
+        "time_s": 673.9000000000001,
+        "fused": {
+          "confirmed": true,
+          "reject_reason": "OK",
+          "rover_mean_enu_m": [
+            -2.8497,
+            -5.3283
+          ],
+          "target_bearing_deg": -5.9,
+          "det_bearing_deg": -7.7,
+          "det_range_m": 1.9,
+          "rgb_depth_skew_s": 0.0,
+          "fused_xy_m": [
+            -2.8394,
+            -5.3385
+          ],
+          "fused_cov_enu": [
+            [
+              0.04147,
+              0.00099
+            ],
+            [
+              0.00099,
+              0.04274
+            ]
+          ],
+          "rover_xy_m": [
+            -2.8497,
+            -5.3283
+          ],
+          "rover_score": 0.7524,
+          "rover_depth_m": 1.705,
+          "association_dist_m": 0.105,
+          "assoc_limit_m": 1.5,
+          "rover_detections": 1,
+          "raw_detections": 1,
+          "raw_max_score": 0.7524,
+          "standoff_m": 1.814,
+          "checked_yaw_rad": 2.9241,
+          "frame_age_s": 0.1,
+          "diagnostics": {
+            "raw_box_count": 1,
+            "raw_box_max_score": 0.7524,
+            "depth_rejected_sparse": 0,
+            "depth_rejected_mad": 0,
+            "depth_samples": [
+              {
+                "bbox": [
+                  148,
+                  204,
+                  194,
+                  239
+                ],
+                "score": 0.7524,
+                "valid_px": 394,
+                "depth_m": 1.705,
+                "mad_m": 0.063,
+                "mean_xy_m": [
+                  -2.8497,
+                  -5.3283
+                ],
+                "reason": "OK"
+              }
+            ],
+            "candidate_assoc_dists_m": [
+              {
+                "bbox": [
+                  148,
+                  204,
+                  194,
+                  239
+                ],
+                "score": 0.7524,
+                "depth_m": 1.705,
+                "valid_px": 394,
+                "mad_m": 0.063,
+                "assoc_dist_m": 0.105
+              }
+            ]
+          }
+        },
+        "hits": 17
+      }
+    }
+  ]
+}

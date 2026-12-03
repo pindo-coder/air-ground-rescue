@@ -1,0 +1,40 @@
+/uav_map/aerial_cloud:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+/uav_map/traversability_cloud:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+/uav_map/traversability:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+/rescue/uav_flight_path:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+/rescue/planned_path:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+/rescue/rover_trajectory:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+/rescue/markers:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+/tf_static:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local

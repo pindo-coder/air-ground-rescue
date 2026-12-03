@@ -1146,6 +1146,34 @@ class GazeboRos2SensorAdaptersTest(unittest.TestCase):
             if core.telemetry_file is not None:
                 core.telemetry_file.close()
 
+    @unittest.skipUnless(HAS_NUMPY and HAS_SCIPY, "numpy and scipy required for start-seg test")
+    def test_route_needs_replan_keeps_verified_recovery_start_and_catches_blocked_start_seg(self):
+        import numpy as np
+        from route_tracker import OnboardObstacleMap
+        from survey_map import BLOCKED, FREE, Grid
+
+        grid = Grid(origin=np.array([-4.0, -4.0]), resolution=0.5, shape=(16, 16))
+        states = np.full(grid.shape, FREE, dtype=np.int8)
+        for r in range(grid.shape[0]):
+            if grid.center((r, 0))[1] < -1.0:
+                states[r, :] = BLOCKED
+        om = OnboardObstacleMap(
+            grid, states,
+            ground_z_m=np.zeros(grid.shape, dtype=np.float32),
+            planning_cost=np.ones(grid.shape, dtype=np.float32),
+            rover_radius_m=0.40,
+        )
+        # Start pose sits 0.125 m south of usable_mask (FREE prior) with pts[1..] inside usable_mask.
+        route = np.array([[0.0, -0.8125], [0.0, -0.4375], [0.0, 0.5625]], dtype=float)
+        self.assertFalse(bool(om.usable_mask[om.fine_grid.cell(route[0])]))
+        self.assertTrue(bool(om.usable_mask[om.fine_grid.cell(route[1])]))
+        needs, reason = om.route_needs_replan(route, 0, route[0], np.empty((0, 2)))
+        self.assertFalse(needs, f"Should not spuriously invalidate recovery pts[0]: {reason}")
+        # Live obstacle sitting directly on pts[0]->pts[1] MUST still trigger replan.
+        needs_obs, reason_obs = om.route_needs_replan(route, 0, route[0], np.array([[0.0, -0.62]]))
+        self.assertTrue(needs_obs)
+        self.assertIn("ROUTE_START_SEG_INVALIDATED", reason_obs)
+
 
 if __name__ == "__main__":
     unittest.main()

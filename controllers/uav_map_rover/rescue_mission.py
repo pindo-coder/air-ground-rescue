@@ -746,6 +746,32 @@ def plan_next_victim(grid, states, planning_cost, rover_xy, rover_yaw,
                 has_planned = True
                 best_planned_euclid = min(best_planned_euclid, d_euc)
         if has_planned:
+            # If every reachable Tier-0 target is a sunken gully/embankment bottleneck,
+            # also evaluate any nearby flat-ground Tier-1 candidate (<= 4.5 m, strictly closer)
+            # so the rover clears adjacent open targets before descending into a narrow gully.
+            t0_planned = [p for p in plans if p["status"] == "PLANNED"]
+            if group is tier0 and tier1 and all(p.get("sunken_target") for p in t0_planned):
+                min_t0_d = min(_euclid(p["victim_candidate"]) for p in t0_planned)
+                for victim in tier1:
+                    d_euc = _euclid(victim)
+                    if d_euc > 4.5 or d_euc >= min_t0_d - 1.5:
+                        break
+                    res = select_victim_approach_point(
+                        grid, states, planning_cost, rover_xy, victim["mean_enu_m"],
+                        rover_radius_m, vctp=vctp, planner_mode=planner_mode, start_yaw=rover_yaw,
+                        ideal_standoff_m=ideal_standoff_m, exclude_victims_xy=all_exclude,
+                        extra_fine_blocked=extra_fine_blocked,
+                        excluded_approaches=excl_map.get(victim["id"]),
+                        allow_stage2=False,
+                        surface_z_m=surface_z_m,
+                        allow_reverse=allow_reverse,
+                    )
+                    res["victim_candidate"] = victim
+                    res["priority_tier"] = (
+                        0 if (res["status"] == "PLANNED" and not res.get("sunken_target"))
+                        else _candidate_priority_tier(victim)
+                    )
+                    plans.append(res)
             break
     reachable = [p for p in plans if p["status"] == "PLANNED"]
     if not reachable:
@@ -1194,7 +1220,12 @@ def plan_local_observation_approach(onboard_map, pose_xy, yaw, victim_xy, vctp,
             if vctp.check_pose(*xy, facing).status != "PASS":
                 continue
             los = _terrain_los_penalty(xy, target, victim_z, onboard_map.grid, vctp, surface_z_m)
-            score = los + 3.0 * travel + 2.0 * abs(standoff - (min_standoff_m + max_standoff_m) / 2)
+            clr_cache = getattr(onboard_map, "_clearance_cache", None)
+            clearance = float(clr_cache[row, col]) if clr_cache is not None else 0.0
+            score = (
+                los + 3.0 * travel + 2.0 * abs(standoff - (min_standoff_m + max_standoff_m) / 2)
+                - 2.0 * min(clearance, 0.60)
+            )
             candidates.append((score, xy))
 
     attempted = []

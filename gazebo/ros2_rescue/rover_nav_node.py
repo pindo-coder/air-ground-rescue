@@ -482,9 +482,11 @@ class RoverMissionCore:
                 )
                 if dep_safe:
                     self.depart_align_wp = np.asarray(depart_wp, dtype=float)
+                    self.depart_align_anchor_xy = np.asarray(rover_xy[:2], dtype=float).copy()
         # Keep live LiDAR/RGB-D obstacle avoidance 100% ACTIVE on all OTHER victims
         # (do NOT pass extra_victim_ignore_xy) so the rover never brushes past another lying victim.
-        leg_goal_tol = 0.20 if sunken else 0.28
+        is_delivery_reapproach = chosen.get("delivery_confirmation") is not None
+        leg_goal_tol = 0.11 if is_delivery_reapproach else (0.20 if sunken else 0.28)
         if self.experiment is not None:
             self.experiment.expert.goal_tolerance_m = leg_goal_tol
         self.controller = RouteNavigationController(
@@ -603,7 +605,14 @@ class RoverMissionCore:
             if not dep_safe:
                 self.depart_align_wp = None
                 return 0.0, 0.0, False
-            return 0.0, float(np.clip(1.6 * err_dep, -0.75, 0.75)), False
+            v_hold = 0.0
+            dep_anchor = getattr(self, "depart_align_anchor_xy", None)
+            if dep_anchor is not None:
+                dxy = np.asarray(pose_xyz[:2], dtype=float) - dep_anchor
+                dx_body = float(dxy[0] * math.cos(yaw) + dxy[1] * math.sin(yaw))
+                if abs(dx_body) > 0.025:
+                    v_hold = float(np.clip(-1.1 * dx_body, -0.14, 0.14))
+            return v_hold, float(np.clip(1.6 * err_dep, -0.75, 0.75)), False
 
         rgbd_frame = None
         if self.experiment is not None and bgr is not None and depth is not None:
@@ -651,11 +660,10 @@ class RoverMissionCore:
                 and dist_victim <= 1.55
                 and self.controller.report.status in ("STOPPED_SAFE", "BLOCKED")
             ):
-                use_recent_confirmation = (
-                    self.controller.report.status == "ARRIVED"
-                    and self.current_leg.get("delivery_confirmation") is not None
-                )
-                self.confirm_phase = "settle" if use_recent_confirmation else "turn"
+                # Always orient toward the victim (when VCTP-safe) before settling and dropping
+                # supplies — even after a short DELIVERY_REAPPROACH carrying a recent confirmation —
+                # so the supply crate lands toward the victim rather than ahead in the exit corridor.
+                self.confirm_phase = "turn"
                 self.confirm_sweep_idx = 0
                 self.confirm_turn_elapsed_s = 0.0
                 self.confirm_turn_blocked = False
@@ -672,6 +680,8 @@ class RoverMissionCore:
             if self.controller.report.status in ("STOPPED_SAFE", "FAILED"):
                 cand = self.current_leg["victim_candidate"]
                 vid = cand["id"]
+                if self.current_leg.get("delivery_confirmation") is not None:
+                    self.reapproached_delivery_vids.discard(vid)
                 if dist_victim <= 3.5 and vid not in self.retried_approach_vids:
                     self.retried_approach_vids.add(vid)
                     self.excluded_approaches_by_vid.setdefault(vid, []).append(
@@ -896,7 +906,7 @@ class RoverMissionCore:
             not cross_view and settled_ok and recent is not None
             and self.controller.report.status == "ARRIVED"
             and 0.0 <= float(now_s) - recent["time_s"] <= 45.0
-            and self.confirm_hit_count == 0
+            and self.confirm_hit_count < self.confirm_min_hits
         ):
             fused = recent["fused"]
             self.confirm_hit_count = recent["hits"]
@@ -910,6 +920,21 @@ class RoverMissionCore:
                 hard_limit_margin_m=self.delivery_position_margin_m,
             )
             delivery_allowed = delivery_margin["within_hard_limit"]
+            if (
+                not delivery_allowed and settled_ok and recent is not None
+                and self.controller.report.status == "ARRIVED"
+                and 0.0 <= float(now_s) - recent["time_s"] <= 45.0
+            ):
+                recent_margin = evaluate_delivery_distance_margin(
+                    pose_xyz[:2], cand["mean_enu_m"], recent["fused"],
+                    aerial_cov_enu=cand.get("covariance_enu"),
+                    hard_limit_margin_m=self.delivery_position_margin_m,
+                )
+                if recent_margin["within_hard_limit"]:
+                    fused = recent["fused"]
+                    self.confirm_hit_count = max(self.confirm_hit_count, int(recent["hits"]))
+                    delivery_margin = recent_margin
+                    delivery_allowed = True
             vid = cand["id"]
             if not delivery_allowed and vid not in self.reapproached_delivery_vids:
                 strong_confirmation = (
@@ -980,9 +1005,17 @@ class RoverMissionCore:
                 excl.append([float(pose_xyz[0]), float(pose_xyz[1])])
                 for view_try in range(count, 2 if sunken else 1):
                     self.confirm_reapproach_counts[vid] = view_try + 1
-                    # A low target can be visible from beyond the bank lip while
-                    # a nearer position remains available for the eventual drop.
-                    ring = {"min_standoff_m": 1.72, "max_standoff_m": 2.25} if view_try else {}
+                    # When already confirmed but too far to drop (`range_needs_new_view`),
+                    # strictly search closer within the hard delivery ceiling instead of backing out.
+                    if range_needs_new_view and delivery_margin is not None:
+                        ring = {
+                            "min_standoff_m": 1.12,
+                            "max_standoff_m": float(delivery_margin["hard_limit_m"]) - 0.10,
+                        }
+                    else:
+                        # A low target can be visible from beyond the bank lip while
+                        # a nearer position remains available for the eventual drop.
+                        ring = {"min_standoff_m": 1.72, "max_standoff_m": 2.25} if view_try else {}
                     alt_plan = select_victim_approach_point(
                         self.grid, self.states, self.planning_cost, pose_xyz[:2], cand["mean_enu_m"],
                         self.rover_radius, vctp=self.vctp, planner_mode=self.planner_mode,

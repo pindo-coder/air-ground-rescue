@@ -707,7 +707,14 @@ class OnboardObstacleMap:
         # Sample along upcoming segments (not just sparse vertices) so obstacles between
         # two 0.5 m waypoints are caught immediately.
         pts = np.asarray(route_xy, dtype=float)
+        rover_xy = np.asarray(rover_xy[:2], dtype=float)
         for i in range(start_i, len(pts)):
+            if i == 0 and len(pts) >= 2 and float(np.linalg.norm(pts[0] - rover_xy)) <= 0.35:
+                # Allow a VCTP-verified recovery start point (`pts[0]` = rover start pose)
+                # as long as the initial escape segment to `pts[1]` remains obstacle-free.
+                if not self._segment_confirmed_free(pts[0], pts[1], local_obstacles_enu):
+                    return True, f"ROUTE_START_SEG_INVALIDATED@{self.fine_grid.cell(pts[0])}"
+                continue
             fcell = self.fine_grid.cell(pts[i])
             if not self.fine_grid.contains(fcell) or not usable[fcell]:
                 return True, f"ROUTE_CELL_INVALIDATED@{fcell}"
