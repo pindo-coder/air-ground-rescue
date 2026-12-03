@@ -1,0 +1,225 @@
+{
+  "mode": "rescue",
+  "planner": "local_observation_approach",
+  "active_victim_id": 2,
+  "goal_xy_m": [
+    -1.4375,
+    -5.0625
+  ],
+  "victim_xy_m": [
+    -2.7873,
+    -5.4123
+  ],
+  "route_xy_m": [
+    [
+      -0.9697120781151856,
+      -6.06550951829734
+    ],
+    [
+      -0.9375,
+      -5.8125
+    ],
+    [
+      -1.0625,
+      -5.5625
+    ],
+    [
+      -1.0625,
+      -5.3125
+    ],
+    [
+      -1.3125,
+      -5.0625
+    ],
+    [
+      -1.4375,
+      -5.0625
+    ]
+  ],
+  "route_length_m": 1.2631137145249423,
+  "all_plans": [
+    {
+      "status": "PLANNED",
+      "planner": "local_observation_approach",
+      "victim_xy_m": [
+        -2.7873,
+        -5.4123
+      ],
+      "approach_xy_m": [
+        -1.4375,
+        -5.0625
+      ],
+      "approach_yaw_rad": -2.88802140319246,
+      "standoff_m": 1.3943887836611424,
+      "sunken_target": true,
+      "route_length_m": 1.2631137145249423,
+      "vctp_audit": {
+        "surface_source": "uav_map_fine",
+        "fine_resolution_m": 0.125,
+        "uncached": true,
+        "audit_step_m": 0.0625,
+        "audit_yaw_step_deg": 7.5,
+        "checked_poses": 61,
+        "path_poses": 22,
+        "sweep_poses": 39,
+        "pass_count": 61,
+        "fail_count": 0,
+        "unknown_count": 0,
+        "pass_rate": 1.0,
+        "all_passed": true,
+        "max_abs_pitch_deg": 7.33,
+        "max_abs_roll_deg": 7.05,
+        "max_wheel_twist_m": 0.0035,
+        "max_wheel_step_m": 0.0533,
+        "max_belly_protrusion_m": 0.0289,
+        "first_failure": null,
+        "failed_xy_m": [],
+        "unknown_xy_m": []
+      },
+      "victim_candidate": {
+        "id": 2,
+        "mean_enu_m": [
+          -2.7873,
+          -5.4123
+        ],
+        "covariance_enu": [
+          [
+            0.06755,
+            0.01973
+          ],
+          [
+            0.01973,
+            0.08977
+          ]
+        ],
+        "radius_95_m": 0.7791,
+        "views": 4,
+        "baseline_m": 12.311,
+        "mean_score": 0.5472,
+        "max_score": 0.6106,
+        "first_timestamp_s": 61.0,
+        "evidence": [
+          "frames/060.jpg",
+          "frames/061.jpg",
+          "frames/076.jpg",
+          "frames/077.jpg"
+        ]
+      },
+      "priority_tier": 0,
+      "delivery_confirmation": {
+        "time_s": 635.7,
+        "fused": {
+          "confirmed": true,
+          "reject_reason": "OK",
+          "rover_mean_enu_m": [
+            -2.8224,
+            -5.4077
+          ],
+          "target_bearing_deg": -12.6,
+          "det_bearing_deg": -12.4,
+          "det_range_m": 1.924,
+          "rgb_depth_skew_s": 0.0,
+          "fused_xy_m": [
+            -2.8177,
+            -5.4091
+          ],
+          "fused_cov_enu": [
+            [
+              0.04151,
+              0.00093
+            ],
+            [
+              0.00093,
+              0.0428
+            ]
+          ],
+          "rover_xy_m": [
+            -2.8224,
+            -5.4077
+          ],
+          "rover_score": 0.7335,
+          "rover_depth_m": 1.705,
+          "association_dist_m": 0.035,
+          "assoc_limit_m": 1.5,
+          "rover_detections": 2,
+          "raw_detections": 2,
+          "raw_max_score": 0.7335,
+          "standoff_m": 1.889,
+          "checked_yaw_rad": 3.0155,
+          "frame_age_s": 0.1,
+          "diagnostics": {
+            "raw_box_count": 2,
+            "raw_box_max_score": 0.7335,
+            "depth_rejected_sparse": 0,
+            "depth_rejected_mad": 0,
+            "depth_samples": [
+              {
+                "bbox": [
+                  163,
+                  206,
+                  209,
+                  239
+                ],
+                "score": 0.7335,
+                "valid_px": 403,
+                "depth_m": 1.705,
+                "mad_m": 0.067,
+                "mean_xy_m": [
+                  -2.8224,
+                  -5.4077
+                ],
+                "reason": "OK"
+              },
+              {
+                "bbox": [
+                  204,
+                  143,
+                  319,
+                  239
+                ],
+                "score": 0.4214,
+                "valid_px": 2035,
+                "depth_m": 0.552,
+                "mad_m": 0.054,
+                "mean_xy_m": [
+                  -1.7409,
+                  -5.5544
+                ],
+                "reason": "OK"
+              }
+            ],
+            "candidate_assoc_dists_m": [
+              {
+                "bbox": [
+                  163,
+                  206,
+                  209,
+                  239
+                ],
+                "score": 0.7335,
+                "depth_m": 1.705,
+                "valid_px": 403,
+                "mad_m": 0.067,
+                "assoc_dist_m": 0.035
+              },
+              {
+                "bbox": [
+                  204,
+                  143,
+                  319,
+                  239
+                ],
+                "score": 0.4214,
+                "depth_m": 0.552,
+                "valid_px": 2035,
+                "mad_m": 0.054,
+                "assoc_dist_m": 1.056
+              }
+            ]
+          }
+        },
+        "hits": 18
+      }
+    }
+  ]
+}

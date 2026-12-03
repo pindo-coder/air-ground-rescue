@@ -133,8 +133,10 @@ def _filter_lidar_body_points(body, pose_xyz, rpy, grid, ground_z_m, z_bias=0.0)
     has_prior = np.isfinite(prior_z)
     h_above = (enu_z - z_bias) - prior_z
 
-    obs_known = has_prior & (h_above >= 0.16) & (h_above <= 1.50)
-    obs_unknown = (~has_prior) & (body[:, 2] >= 0.18 + 0.26 * horiz) & (body[:, 2] <= 1.50)
+    # Filter overhead tree canopy above rover clearance (>0.70 m vs 0.42 m rover height)
+    # while keeping full 0.16 m low-obstacle sensitivity.
+    obs_known = has_prior & (h_above >= 0.16) & (h_above <= 0.70)
+    obs_unknown = (~has_prior) & (body[:, 2] >= 0.18 + 0.26 * horiz) & (body[:, 2] <= 0.75)
     keep = obs_known | obs_unknown
     if not np.any(keep):
         return np.empty((0, 2), dtype=float), np.empty((0, 2), dtype=float)
@@ -256,9 +258,11 @@ def extract_rgbd_obstacles(depth_image, pose_xyz, rpy, grid, ground_z_m,
     has_prior = np.isfinite(prior_z)
     h_above = (enu_z - z_bias) - prior_z
 
-    raised_known = has_prior & (horiz <= 3.8) & (h_above >= 0.15) & (h_above <= 1.45)
+    # Ignore overhead tree foliage above rover roof clearance (>0.70 m vs 0.42 m rover height)
+    # while keeping full 0.15 m ground-obstacle sensitivity (e.g. lying casualties, low shrubs).
+    raised_known = has_prior & (horiz <= 3.8) & (h_above >= 0.15) & (h_above <= 0.70)
     drop_known = has_prior & (horiz <= 2.8) & (h_above <= -0.28)
-    raised_unknown = (~has_prior) & (horiz <= 3.2) & (body[:, 2] >= 0.18 + 0.28 * horiz) & (body[:, 2] <= 1.45)
+    raised_unknown = (~has_prior) & (horiz <= 3.2) & (body[:, 2] >= 0.18 + 0.28 * horiz) & (body[:, 2] <= 0.75)
     drop_unknown = (~has_prior) & (horiz <= 2.4) & (body[:, 2] <= -0.28 - 0.32 * horiz)
 
     drops = drop_known | drop_unknown
@@ -761,10 +765,25 @@ class OnboardObstacleMap:
         goal_xy = np.asarray(goal_xy, dtype=float)
         usable = self.usable_mask
         base_cost = np.ones(self.fine_grid.shape, dtype=float) if self.fine_cost is None else self.fine_cost.copy()
-        edge_pen = np.where(self._clearance_cache < 0.75, 1.6 * (0.75 - self._clearance_cache) / 0.35, 0.0)
+        edge_pen = np.where(self._clearance_cache < 0.75, 3.2 * (0.75 - self._clearance_cache) / 0.35, 0.0)
         plan_cost = base_cost + edge_pen
         if vctp is not None and vctp.surface.fine_grid.shape == self.fine_grid.shape:
             plan_cost = plan_cost + vctp.surface.roughness_penalty()
+            bump_pen = getattr(vctp.surface, "_bump_penalty_cache", None)
+            if bump_pen is None:
+                from scipy.ndimage import maximum_filter as _max_filter, median_filter as _med_filter
+                raw_fz = np.asarray(getattr(vctp.surface, "_raw_free_z", vctp.surface.fine_z_m), dtype=float)
+                fin_mask = np.isfinite(raw_fz)
+                if np.any(fin_mask):
+                    filled = np.where(fin_mask, raw_fz, float(np.nanmedian(raw_fz)))
+                    med3 = _med_filter(filled, size=3, mode="nearest")
+                    bump_map = np.where(fin_mask, np.abs(raw_fz - med3), 0.0)
+                    bump_halo = _max_filter(bump_map, size=5, mode="nearest")
+                    bump_pen = np.where(bump_halo > 0.032, 15.0 + 35.0 * (bump_halo - 0.032) / 0.012, 0.0)
+                else:
+                    bump_pen = np.zeros(self.fine_grid.shape, dtype=float)
+                vctp.surface._bump_penalty_cache = bump_pen
+            plan_cost = plan_cost + bump_pen
 
         rover_fcell = self.fine_grid.cell(rover_xy)
         goal_fcell = self.fine_grid.cell(goal_xy)

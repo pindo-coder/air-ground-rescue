@@ -115,6 +115,14 @@ class UavNavigationTests(unittest.TestCase):
         self.assertGreater(drops2, 0)
         self.assertGreater(len(b2), 0)
 
+        # Overhead tree canopy (top rows at 1.6 m depth -> ~1.1 m above ground, well above 0.42 m rover)
+        # must NOT be projected onto the ground obstacle map.
+        depth_canopy = depth.copy()
+        depth_canopy[0:45, 100:220] = 1.6
+        b3, e3, drops3 = extract_rgbd_obstacles(depth_canopy, pose_xyz, (0.0, 0.0, 0.0), grid, ground_z)
+        self.assertEqual(len(b3), 0)
+        self.assertEqual(drops3, 0)
+
     def test_onboard_map_replans_detour_and_stops_when_corridor_blocked_by_unknowns(self):
         grid = Grid.from_bounds([[0.0, 0.0], [10.0, 10.0]], 0.5)
         states = np.full(grid.shape, FREE, dtype=np.int8)

@@ -486,7 +486,7 @@ class RoverMissionCore:
         # Keep live LiDAR/RGB-D obstacle avoidance 100% ACTIVE on all OTHER victims
         # (do NOT pass extra_victim_ignore_xy) so the rover never brushes past another lying victim.
         is_delivery_reapproach = chosen.get("delivery_confirmation") is not None
-        leg_goal_tol = 0.11 if is_delivery_reapproach else (0.20 if sunken else 0.28)
+        leg_goal_tol = 0.11 if is_delivery_reapproach else 0.20
         if self.experiment is not None:
             self.experiment.expert.goal_tolerance_m = leg_goal_tol
         self.controller = RouteNavigationController(
@@ -952,7 +952,7 @@ class RoverMissionCore:
                         self.onboard_map, pose_xyz[:2], rpy_est[2], cand["mean_enu_m"],
                         self.vctp, [pose_xyz[:2]], self.layers.get("surface_z_m"), live_obs_enu,
                         min_standoff_m=1.12,
-                        max_standoff_m=delivery_margin["hard_limit_m"] - 0.10,
+                        max_standoff_m=delivery_margin["hard_limit_m"] - 0.05,
                         confirmed_victim_xy=fused["fused_xy_m"],
                     )
                 if closer is not None:
@@ -1010,7 +1010,7 @@ class RoverMissionCore:
                     if range_needs_new_view and delivery_margin is not None:
                         ring = {
                             "min_standoff_m": 1.12,
-                            "max_standoff_m": float(delivery_margin["hard_limit_m"]) - 0.10,
+                            "max_standoff_m": float(delivery_margin["hard_limit_m"]) - 0.05,
                         }
                     else:
                         # A low target can be visible from beyond the bank lip while

@@ -26,7 +26,7 @@ from perception import covariance_intersection
 VICTIM_NO_RUNOVER_RADIUS_M = 0.65
 ROVER_HALF_DIAGONAL_M = 0.254  # hypot(0.150, 0.205) wheel corner envelope
 TURN_SWEEP_CLEARANCE_RADIUS_M = 0.36
-DEFAULT_IDEAL_STANDOFF_M = 1.32
+DEFAULT_IDEAL_STANDOFF_M = 1.40
 DEFAULT_SWEEP_ANGLES_DEG = (22.0, -22.0)
 DELIVERY_TOLERANCE_M = 1.80
 DEFAULT_DELIVERY_MARGIN_M = 0.30
@@ -61,7 +61,7 @@ def parse_confirm_sweep_angles_deg(raw: str | None = None, max_sweeps: int = 2) 
 
 def _mask_victims_on_states(grid, states, exclude_victims_xy, rover_radius_m,
                             exclusion_radius_m=0.60, start_xy=None,
-                            active_victim_xy=None, active_exclusion_radius_m=0.52):
+                            active_victim_xy=None, active_exclusion_radius_m=0.62):
     """Return a copy of coarse `states` with detected victim footprints marked BLOCKED.
 
     Uses a tighter radius around `active_victim_xy` so `center_mask` does not double-inflate
@@ -216,7 +216,7 @@ def _terrain_los_penalty(app_xy, victim_xy, victim_z, grid, vctp=None, surface_z
 
 def select_victim_approach_point(grid, states, planning_cost, start_xy, victim_xy,
                                  rover_radius_m, vctp=None, planner_mode="igha_vctp",
-                                 start_yaw=0.0, min_standoff_m=1.22, max_standoff_m=1.54,
+                                 start_yaw=0.0, min_standoff_m=1.30, max_standoff_m=1.54,
                                  ideal_standoff_m=None, exclude_victims_xy=None,
                                  victim_exclusion_radius_m=0.60,
                                  extra_fine_blocked=None, excluded_approaches=None,
@@ -260,7 +260,7 @@ def select_victim_approach_point(grid, states, planning_cost, start_xy, victim_x
             # Guide fine A* around sharp isolated >=3.2 cm ground sticks/rocks (zero on smooth slopes!).
             from scipy.ndimage import maximum_filter as _max_filter
             bump_halo = _max_filter(bump_map, size=5, mode="nearest")
-            fine_cost = fine_cost + np.where(bump_halo > 0.032, 35.0 * (bump_halo - 0.032) / 0.012, 0.0)
+            fine_cost = fine_cost + np.where(bump_halo > 0.032, 15.0 + 35.0 * (bump_halo - 0.032) / 0.012, 0.0)
     # Add a strong soft repulsive cost halo (radius 1.25 m) around OTHER non-active victims
     # so transit routes naturally swing >= 1.25 m clear of 1.75 m-long lying casualties in open
     # ground without falsely sealing unavoidable narrow bottleneck throats.
@@ -1175,7 +1175,13 @@ def plan_closer_delivery_reapproach(onboard_map, pose_xy, yaw, aerial_xy, fused_
         route, status, meta = onboard_map.replan_with_audit(
             pose, cxy, vctp=vctp, start_yaw=yaw, max_vctp_retries=3,
         )
-        if route is not None and meta.get("vctp_all_passed", False) and meta.get("full_hard_verified", True):
+        if (
+            route is not None
+            and meta.get("vctp_all_passed", False)
+            and meta.get("full_hard_verified", True)
+            and float(np.min(np.linalg.norm(route - aerial[None, :], axis=1))) >= 0.95
+            and float(np.min(np.linalg.norm(route - fused[None, :], axis=1))) >= 0.95
+        ):
             return dict(
                 approach_xy_m=[round(float(cxy[0]), 4), round(float(cxy[1]), 4)],
                 approach_yaw_rad=round(face_yaw, 4),

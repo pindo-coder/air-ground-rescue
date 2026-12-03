@@ -1,0 +1,159 @@
+{
+  "reports": [
+    {
+      "time_s": 498.902,
+      "type": "report",
+      "victim_id": 1,
+      "confirm_token": "confirm_v1_498.9",
+      "onboard_confirmed": true,
+      "xy_enu_m": [
+        1.7989,
+        0.4713
+      ],
+      "cross_view": true,
+      "aerial_score": 0.6635,
+      "rover_score": 0.4319,
+      "confirm_hits": 13,
+      "target_bearing_deg": 9.5,
+      "det_bearing_deg": 3.4,
+      "rover_pose_xy_m": [
+        0.6312,
+        -0.2842
+      ],
+      "settled_s": 2.3,
+      "delivery_margin": {
+        "within_margin": false,
+        "within_hard_limit": true,
+        "d_aerial_m": 1.5432,
+        "d_fused_m": 1.3907,
+        "d_conservative_m": 1.5432,
+        "sigma_total_m": 0.2122,
+        "safe_standoff_ceiling_m": 1.5,
+        "hard_limit_m": 1.7,
+        "shortfall_m": 0.0432
+      }
+    },
+    {
+      "time_s": 523.1,
+      "type": "report",
+      "victim_id": 11,
+      "confirm_token": "confirm_v11_523.1",
+      "onboard_confirmed": true,
+      "xy_enu_m": [
+        -1.225,
+        -0.7693
+      ],
+      "cross_view": true,
+      "aerial_score": 0.4956,
+      "rover_score": 0.5385,
+      "confirm_hits": 19,
+      "target_bearing_deg": 18.7,
+      "det_bearing_deg": 15.4,
+      "rover_pose_xy_m": [
+        -0.834,
+        -0.0709
+      ],
+      "settled_s": 2.3,
+      "delivery_margin": {
+        "within_margin": true,
+        "within_hard_limit": true,
+        "d_aerial_m": 1.4861,
+        "d_fused_m": 0.8004,
+        "d_conservative_m": 1.4861,
+        "sigma_total_m": 0.2139,
+        "safe_standoff_ceiling_m": 1.5,
+        "hard_limit_m": 1.7,
+        "shortfall_m": 0.0
+      }
+    },
+    {
+      "time_s": 654.3,
+      "type": "report",
+      "victim_id": 2,
+      "confirm_token": "confirm_v2_654.3",
+      "onboard_confirmed": true,
+      "xy_enu_m": [
+        -2.1789,
+        -5.0226
+      ],
+      "cross_view": true,
+      "aerial_score": 0.5472,
+      "rover_score": 0.518,
+      "confirm_hits": 6,
+      "target_bearing_deg": 2.4,
+      "det_bearing_deg": -23.0,
+      "rover_pose_xy_m": [
+        -1.3675,
+        -5.2101
+      ],
+      "settled_s": 2.2,
+      "delivery_margin": {
+        "within_margin": true,
+        "within_hard_limit": true,
+        "d_aerial_m": 1.4341,
+        "d_fused_m": 0.8328,
+        "d_conservative_m": 1.4341,
+        "sigma_total_m": 0.2126,
+        "safe_standoff_ceiling_m": 1.5,
+        "hard_limit_m": 1.7,
+        "shortfall_m": 0.0
+      }
+    }
+  ],
+  "deliveries": [
+    {
+      "time_s": 498.902,
+      "type": "delivery",
+      "victim_id": 1,
+      "confirm_token": "confirm_v1_498.9",
+      "onboard_confirmed": true,
+      "victim_xy_m": [
+        1.7989,
+        0.4713
+      ],
+      "rover_xy_m": [
+        0.6312,
+        -0.2842
+      ],
+      "rover_yaw_rad": 0.4905,
+      "confirm_hits": 13,
+      "settled_s": 2.3
+    },
+    {
+      "time_s": 523.1,
+      "type": "delivery",
+      "victim_id": 11,
+      "confirm_token": "confirm_v11_523.1",
+      "onboard_confirmed": true,
+      "victim_xy_m": [
+        -1.225,
+        -0.7693
+      ],
+      "rover_xy_m": [
+        -0.834,
+        -0.0709
+      ],
+      "rover_yaw_rad": -2.2751,
+      "confirm_hits": 19,
+      "settled_s": 2.3
+    },
+    {
+      "time_s": 654.3,
+      "type": "delivery",
+      "victim_id": 2,
+      "confirm_token": "confirm_v2_654.3",
+      "onboard_confirmed": true,
+      "victim_xy_m": [
+        -2.1789,
+        -5.0226
+      ],
+      "rover_xy_m": [
+        -1.3675,
+        -5.2101
+      ],
+      "rover_yaw_rad": -3.0566,
+      "confirm_hits": 6,
+      "settled_s": 2.2
+    }
+  ]
+}
